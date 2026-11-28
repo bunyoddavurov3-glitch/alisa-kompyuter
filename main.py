@@ -122,6 +122,17 @@ def action_response(device_id, capability_type, instance, status, error_code=Non
 
 
 def queue_command(command, **extra):
+    control=app.extensions.get("pc_control")
+    if control and command in {"play","pause","play_pause","stop","next","previous","mute","unmute","volume_set","volume_up","volume_down"}:
+        if not control.online():return False
+        if control.telemetry.get("agent_version")=="3.1":
+            try:
+                data=extra.copy()
+                if command=="mute" and data.get("value") is False:command="unmute"
+                control.execute(command,control.validate(command,data))
+                return True
+            except ValueError:return False
+        if command in {"play","pause"}:return False
     item = {"command": command, "created_at": time.time()}
     item.update(extra)
     with QUEUE_LOCK:
@@ -131,6 +142,7 @@ def queue_command(command, **extra):
     control=app.extensions.get("pc_control")
     if control:control.touch();control.wake_poll()
     print(f"Yandex: {command} buyrug'i navbatga qo'shildi", flush=True)
+    return True
 
 
 def set_timer(minutes):
@@ -301,6 +313,16 @@ def query_devices():
     devices = []
     for device in body.get("devices", []):
         capabilities = [{"type": "devices.capabilities.on_off", "state": {"instance": "on", "value": online}}]
+        control=app.extensions.get("pc_control")
+        if online and control and control.online():
+            t=control.telemetry
+            m=t.get("media") or {}
+            if m.get("status") in {"playing","paused","stopped"}:
+                capabilities.append({"type":"devices.capabilities.toggle","state":{"instance":"pause","value":m["status"]!="playing"}})
+            if type(t.get("muted")) is bool:
+                capabilities.append({"type":"devices.capabilities.toggle","state":{"instance":"mute","value":t["muted"]}})
+            if type(t.get("volume")) is int:
+                capabilities.append({"type":"devices.capabilities.range","state":{"instance":"volume","value":t["volume"]}})
         if remaining is not None:
             capabilities.append({"type": "devices.capabilities.range", "state": {"instance": "channel", "value": max(1, int((remaining + 59) / 60))}})
         else:
@@ -328,7 +350,11 @@ def device_action():
         pause_capability = next((c for c in capabilities if c.get("type") == "devices.capabilities.toggle" and c.get("state", {}).get("instance") == "pause"), None)
         if pause_capability is not None:
             state = pause_capability.get("state", {})
-            queue_command("play_pause", value=bool(state.get("value")))
+            value=state.get("value")
+            if type(value) is not bool:
+                return action_response(device_id,"devices.capabilities.toggle","pause","ERROR","INVALID_VALUE","Pauza qiymati noto'g'ri")
+            if not queue_command("pause" if value else "play"):
+                return action_response(device_id,"devices.capabilities.toggle","pause","ERROR","DEVICE_UNREACHABLE","Agent v3.1 yoki faol aloqa kerak")
             return action_response(device_id, "devices.capabilities.toggle", "pause", "DONE")
 
         for capability in capabilities:
@@ -354,7 +380,8 @@ def device_action():
                 return action_response(device_id, ctype, instance, "ERROR", "INVALID_ACTION", "Kompyuterni masofadan yoqish hozircha qo'llab-quvvatlanmaydi")
 
             if ctype == "devices.capabilities.toggle" and instance == "mute":
-                queue_command("mute", value=bool(value))
+                if not queue_command("mute", value=bool(value)):
+                    return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
                 return action_response(device_id, ctype, instance, "DONE")
 
             if ctype == "devices.capabilities.range" and instance == "volume":
@@ -365,10 +392,12 @@ def device_action():
                 if relative:
                     command = "volume_up" if amount > 0 else "volume_down"
                     count = max(1, min(100, int(round(abs(amount)))))
-                    queue_command(command, count=count)
+                    if not queue_command(command, count=count):
+                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
                 else:
                     percent = max(0, min(100, int(round(amount))))
-                    queue_command("volume_set", percent=percent)
+                    if not queue_command("volume_set", percent=percent):
+                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
                 return action_response(device_id, ctype, instance, "DONE")
 
             if ctype == "devices.capabilities.range" and instance == "channel":
@@ -386,13 +415,16 @@ def device_action():
             if ctype == "devices.capabilities.mode" and instance == "program":
                 mode = str(value or "")
                 if mode in ("▶️⏸️", "one", "play_pause"):
-                    queue_command("play_pause")
+                    if not queue_command("play_pause"):
+                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
                     return action_response(device_id, ctype, instance, "DONE")
                 if mode in ("⏮️", "two", "previous"):
-                    queue_command("previous")
+                    if not queue_command("previous"):
+                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
                     return action_response(device_id, ctype, instance, "DONE")
                 if mode in ("⏭️", "three", "next"):
-                    queue_command("next")
+                    if not queue_command("next"):
+                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
                     return action_response(device_id, ctype, instance, "DONE")
                 if mode == "auto":
                     cancel_timer()

@@ -149,6 +149,12 @@ class Control:
             if action in {"shutdown","restart","sleep","hibernate"} and data.get("confirm") is not True:
                 raise ValueError("Tasdiqlash zarur")
             return {}
+        if action in {"play","pause"}:
+            return {}
+        if action in {"volume_up","volume_down"}:
+            val=data.get("count",5)
+            if type(val) is not int or not 1<=val<=100:raise ValueError("Ovoz qadami 1–100")
+            return {"count":val}
         if action=="volume_set":
             val=data.get("percent")
             if type(val) is not int or not 0<=val<=100: raise ValueError("Ovoz 0–100")
@@ -173,6 +179,8 @@ class Control:
                 except Exception:pass
             return "power_requested"
         if not self.online(): raise ValueError("Agent offline; buyruq navbatga qo'yilmadi")
+        if action in {"play","pause"} and self.telemetry.get("agent_version")!="3.1":
+            raise ValueError("Alohida Play/Pause uchun Agent v3.1 kerak")
         self.touch()
         with self.db() as db:
             db.execute("INSERT INTO commands VALUES(?,?,?,?,?,?,?)",(secrets.token_hex(16),action,json.dumps(data),time.time()+25,"queued",self.boot_id,time.time()))
@@ -369,7 +377,10 @@ def register(app):
             db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND (expires<? OR boot_id!=?)",(time.time(),boot))
             ack=body.get("ack")
             if isinstance(ack,dict) and isinstance(ack.get("id"),str) and isinstance(ack.get("state"),str) and ack.get("state") in {"submitted","failed","completed"}:
-                db.execute("UPDATE commands SET state=? WHERE id=? AND state='sent' AND boot_id=?",(ack["state"],ack["id"],boot))
+                row=db.execute("SELECT action FROM commands WHERE id=? AND state='sent' AND boot_id=?",(ack["id"],boot)).fetchone()
+                if row:
+                    db.execute("UPDATE commands SET state=? WHERE id=?",(ack["state"],ack["id"]))
+                    log.info("Agent ACK: %s %s",row["action"],ack["state"])
         def take():
             with c.db() as db:
                 if c.boot_id!=boot:return None
@@ -419,13 +430,17 @@ def register(app):
         txt="PC Control: "+("ONLINE" if c.online() else "OFFLINE / noma'lum")
         parts=cmd.split()
         op=parts[0].split("@")[0] if parts else ""
-        if op in ("/status","/start","/panel"):c.touch()
+        if op in ("/status","/start","/panel","/media"):c.touch()
         if op=="/status" and c.online():
             t=c.telemetry
             txt+="\nCPU: "+str(t.get("cpu","—"))+"%\nRAM: "+str(t.get("ram","—"))+"%"
-        actions={"/off":"shutdown","/restart":"restart","/on":"pc_on","/play":"play_pause","/next":"next","/prev":"previous","/mute":"mute","/unmute":"unmute","/cancel":"cancel_shutdown"}
+        actions={"/off":"shutdown","/restart":"restart","/on":"pc_on","/play":"play","/pause":"pause","/toggle":"play_pause","/stop":"stop","/volup":"volume_up","/voldown":"volume_down","/next":"next","/prev":"previous","/mute":"mute","/unmute":"unmute","/cancel":"cancel_shutdown"}
         modes={"/ulash":"active","/uzish":"standby","/eco":"eco","/auto":"auto"}
-        if op in modes:
+        if op=="/media":
+            t=c.telemetry if c.online() else {}
+            m=t.get("media") or {}
+            txt="Media: "+str(m.get("status","noma'lum"))+"\n"+str(m.get("title") or "—")+"\n"+str(m.get("artist") or "")+"\nOvoz: "+str(t.get("volume") if t.get("volume") is not None else "—")+"%"
+        elif op in modes:
             c.set_mode(modes[op]);txt="Ulanish rejimi: "+c.mode.upper()+". Alisa va taymerlar faol."
         elif op in actions or op=="/volume":
             try:
@@ -434,16 +449,17 @@ def register(app):
                 if op in ("/off","/restart") and parts[1:]!=["yes"]:
                     raise ValueError("Tasdiqlash: "+op+" yes")
                 if op=="/volume": data={"percent":int(parts[1])}
+                if op in ("/volup","/voldown"):data={"count":int(parts[1]) if len(parts)>1 else 5}
                 txt=c.execute(action,c.validate(action,data))
             except (ValueError,IndexError) as exc:txt=str(exc)
             except Exception:txt="Buyruq bajarilmadi"
         elif op in ("/start","/help"):
-            txt+="\n/status /on /off yes /restart yes /cancel /play /next /prev /mute /unmute /volume 50\n/ulash /uzish /eco /auto\nRozetka va taymerlar Mini App ichida."
+            txt+="\n/status /on /off yes /restart yes /cancel /play /pause /toggle /stop /next /prev /mute /unmute /volume 50 /volup /voldown /media\n/ulash /uzish /eco /auto\nRozetka va taymerlar Mini App ichida."
         url=os.getenv("PC_PUBLIC_URL","").rstrip("/")+"/pc/"
         out={"chat_id":chat["id"],"text":txt}
         if url.startswith("https://"):
             out["reply_markup"]={"inline_keyboard":[[{"text":"Boshqaruv paneli","web_app":{"url":url}}]]}
-        if op in modes or op in actions or op in ("/start","/status","/panel","/help","/volume"):
+        if op in modes or op in actions or op in ("/start","/status","/panel","/help","/volume","/media"):
             if not c.bot_token:return jsonify(ok=True)
             try:requests.post("https://api.telegram.org/bot"+c.bot_token+"/sendMessage",json=out,timeout=8).raise_for_status()
             except requests.RequestException:pass
@@ -470,7 +486,7 @@ def register(app):
             for method,data in [
                 ("setWebhook",{"url":url+"/pc/telegram","secret_token":secret,"allowed_updates":["message"]}),
                 ("setChatMenuButton",{"menu_button":{"type":"web_app","text":"PC Control","web_app":{"url":url+"/pc/"}}}),
-                ("setMyCommands",{"commands":[{"command":"start","description":"Boshqaruv paneli"},{"command":"status","description":"Holat"},{"command":"on","description":"Yoqish"},{"command":"off","description":"O'chirish: /off yes"},{"command":"cancel","description":"O'chirishni bekor qilish"},{"command":"ulash","description":"Faol rejim"},{"command":"uzish","description":"Kutish rejimi"},{"command":"eco","description":"Tejamkor rejim"},{"command":"auto","description":"Smart Auto"}]})]:
+                ("setMyCommands",{"commands":[{"command":"start","description":"Boshqaruv paneli"},{"command":"status","description":"Holat"},{"command":"on","description":"Yoqish"},{"command":"off","description":"O'chirish: /off yes"},{"command":"cancel","description":"O'chirishni bekor qilish"},{"command":"ulash","description":"Faol rejim"},{"command":"uzish","description":"Kutish rejimi"},{"command":"eco","description":"Tejamkor rejim"},{"command":"auto","description":"Smart Auto"},{"command":"play","description":"Ijroni boshlash"},{"command":"pause","description":"Pauza"},{"command":"toggle","description":"Play/Pause"},{"command":"stop","description":"To‘xtatish"},{"command":"next","description":"Keyingi trek"},{"command":"prev","description":"Oldingi trek"},{"command":"mute","description":"Ovozni o‘chirish"},{"command":"unmute","description":"Ovozni tiklash"},{"command":"volume","description":"Ovoz: /volume 50"},{"command":"volup","description":"Ovoz +5%"},{"command":"voldown","description":"Ovoz -5%"},{"command":"media","description":"Media holati"}]})]:
                 response=requests.post(prefix+"/"+method,json=data,timeout=10)
                 print("Telegram setup",method,response.status_code, bool(response.json().get("ok")),flush=True)
                 if not response.ok or not response.json().get("ok"):

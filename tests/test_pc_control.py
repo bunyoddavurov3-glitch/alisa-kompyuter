@@ -161,4 +161,33 @@ class TestLongPolling(unittest.TestCase):
                 r=app.test_client().post("/pc/agent/poll",headers={"X-Agent-Token":"test-agent"},json={"boot_id":"test","protocol":3,"telemetry":{}})
             self.assertIsNone(r.json["command"])
             with c.db() as db:self.assertEqual(db.execute("SELECT state FROM commands").fetchone()[0],"expired")
+
+
+class TestMediaCommands(unittest.TestCase):
+    def test_media_validation_and_version_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(os.path.join(d,"db"));c.boot_id="test";c.last_seen=time.time()
+            for a in ("play","pause","play_pause","stop","next","previous","mute","unmute"):
+                self.assertEqual(c.validate(a,{}),{})
+            for a in ("volume_up","volume_down"):
+                self.assertEqual(c.validate(a,{}),{"count":5})
+                with self.assertRaises(ValueError):c.validate(a,{"count":101})
+            with self.assertRaises(ValueError):c.execute("play",{})
+            c.telemetry={"agent_version":"3.1"}
+            self.assertEqual(c.execute("play",{}),"queued")
+            self.assertEqual(c.execute("pause",{}),"queued")
+    def test_ack_submitted_distinct_from_completed(self):
+        from flask import Flask
+        from unittest.mock import patch
+        from pc_control import register
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"PC_CONTROL_ENABLED":"1","PC_CONTROL_DB":os.path.join(d,"test.db"),"AGENT_SECRET":"test-agent"}), patch("pc_control.threading.Thread.start"):
+            app=Flask("media");register(app);c=app.extensions["pc_control"]
+            c.boot_id="test";c.last_seen=time.time();c.telemetry={"agent_version":"3.1"}
+            c.execute("play_pause",{})
+            client=app.test_client();hdr={"X-Agent-Token":"test-agent"}
+            r=client.post("/pc/agent/poll",headers=hdr,json={"boot_id":"test","protocol":3,"telemetry":{}})
+            cid=r.json["command"]["id"]
+            with patch.object(c.signal,"wait_for",return_value=False):
+                client.post("/pc/agent/poll",headers=hdr,json={"boot_id":"test","protocol":3,"telemetry":{},"ack":{"id":cid,"state":"submitted"}})
+            with c.db() as db:self.assertEqual(db.execute("SELECT state FROM commands WHERE id=?",(cid,)).fetchone()[0],"submitted")
 if __name__=="__main__":unittest.main()
