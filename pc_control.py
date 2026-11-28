@@ -83,6 +83,7 @@ class Control:
         self.last_alert={}
         self.high_since={}
         self.last_alert_check=0
+        self.integration_status={"telegram":"not_checked","yandex":"not_checked"}
         self.last_seen=0
         self.boot_id=""
         self.plug=Plug((os.getenv("SMART_HOME_API","") or os.getenv("YANDEX_IOT_TOKEN","")),os.getenv("SHARED_PLUG_ID",""),os.getenv("PC_WAKE_PLUG_ID",""))
@@ -238,7 +239,7 @@ def register(app):
         return send_from_directory(os.path.join(os.path.dirname(__file__),"pc_web"),"index.html")
     @bp.get("/ready")
     def ready():
-        return jsonify(ok=True,agent_online=c.online(),bot_configured=bool(c.bot_token and c.allowed),iot_configured=bool(c.plug.token),wake_configured=c.status()["wake_configured"])
+        return jsonify(ok=True)
     @bp.get("/status")
     def status():
         if not user():return error("Ruxsat yo'q",401)
@@ -247,7 +248,7 @@ def register(app):
             db.execute("DELETE FROM commands WHERE created<?",(time.time()-30*86400,))
             jobs=[dict(x) for x in db.execute("SELECT id,action,due,state,note FROM jobs ORDER BY due DESC LIMIT 50")]
             commands=[dict(x) for x in db.execute("SELECT id,action,state,created FROM commands ORDER BY created DESC LIMIT 10")]
-        return jsonify(ok=True,**c.status(),jobs=jobs,commands=commands)
+        return jsonify(ok=True,**c.status(),jobs=jobs,commands=commands,integrations=c.integration_status)
     @bp.post("/action")
     def action():
         if not user():return error("Ruxsat yo'q",401)
@@ -354,20 +355,31 @@ def register(app):
             prefix="https://api.telegram.org/bot"+c.bot_token
             me=requests.get(prefix+"/getMe",timeout=10)
             print("Telegram getMe",me.status_code,bool(me.json().get("ok")),flush=True)
-            if not me.ok or not me.json().get("ok"):return
+            if not me.ok or not me.json().get("ok"):
+                c.integration_status["telegram"]="token_invalid";return
+            existing=requests.get(prefix+"/getWebhookInfo",timeout=10)
+            if not existing.ok or not existing.json().get("ok"):
+                print("Telegram webhook read failed; no changes made",flush=True);return
+            previous=existing.json().get("result",{}).get("url","")
+            if previous and previous!=url+"/pc/telegram":
+                c.integration_status["telegram"]="existing_webhook";print("Telegram webhook already points elsewhere; no changes made",flush=True);return
             for method,data in [
                 ("setWebhook",{"url":url+"/pc/telegram","secret_token":secret,"allowed_updates":["message"]}),
                 ("setChatMenuButton",{"menu_button":{"type":"web_app","text":"PC Control","web_app":{"url":url+"/pc/"}}}),
                 ("setMyCommands",{"commands":[{"command":"start","description":"Boshqaruv paneli"},{"command":"status","description":"Holat"},{"command":"on","description":"Yoqish"},{"command":"off","description":"O'chirish: /off yes"},{"command":"cancel","description":"O'chirishni bekor qilish"}]})]:
                 response=requests.post(prefix+"/"+method,json=data,timeout=10)
                 print("Telegram setup",method,response.status_code, bool(response.json().get("ok")),flush=True)
-        except Exception: print("Telegram setup failed; verify token",flush=True)
+                if not response.ok or not response.json().get("ok"):
+                    c.integration_status["telegram"]="setup_failed";return
+            c.integration_status["telegram"]="ok"
+        except Exception: c.integration_status["telegram"]="setup_failed";print("Telegram setup failed; verify token",flush=True)
     threading.Thread(target=c.worker,daemon=True,name="pc-scheduler").start()
     threading.Thread(target=bot_setup,daemon=True,name="telegram-setup").start()
     def iot_check():
         if not c.plug.token:return
         try:
             data=c.plug.call("GET","user/info")
+            c.integration_status["yandex"]="ok"
             print("Yandex IoT read check OK; devices:",len(data.get("devices",[])),flush=True)
-        except Exception: print("Yandex IoT read check failed; verify SMART_HOME_API",flush=True)
+        except Exception: c.integration_status["yandex"]="read_failed";print("Yandex IoT read check failed; verify SMART_HOME_API",flush=True)
     threading.Thread(target=iot_check,daemon=True,name="iot-check").start()

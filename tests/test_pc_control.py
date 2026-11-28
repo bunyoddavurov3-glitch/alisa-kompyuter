@@ -35,7 +35,6 @@ class TestSafety(unittest.TestCase):
             jid=c.schedule("shutdown",{"confirm":True},time.time()+60)
             with Control(path).db() as db:
                 self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",(jid,)).fetchone()[0],"pending")
-if __name__=="__main__":unittest.main()
 
 class TestNewSafety(unittest.TestCase):
     def test_dedicated_already_on_never_cycled(self):
@@ -47,3 +46,32 @@ class TestNewSafety(unittest.TestCase):
             c=Control(os.path.join(d,"db"));c.plug.shared="shared";c.plug.set=Mock()
             with self.assertRaises(ValueError):c.execute("plug_off",{})
             c.plug.set.assert_not_called()
+
+class TestApi(unittest.TestCase):
+    def test_protected_routes(self):
+        from flask import Flask
+        from unittest.mock import patch
+        from pc_control import register
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"PC_CONTROL_ENABLED":"1","PC_CONTROL_DB":os.path.join(d,"test.db"),"AGENT_SECRET":"test-agent","BOT_TOKEN":"test-bot","ADMIN_ID":"42"}), patch("pc_control.threading.Thread.start"):
+            app=Flask("test")
+            register(app)
+            client=app.test_client()
+            self.assertEqual(client.get("/pc/ready").status_code,200)
+            self.assertEqual(client.get("/pc/status").status_code,401)
+            self.assertEqual(client.post("/pc/action",json={"action":"shutdown"}).status_code,401)
+            self.assertEqual(client.post("/pc/agent/poll",json={}).status_code,401)
+            reply=client.post("/pc/agent/poll",headers={"X-Agent-Token":"test-agent"},json={"boot_id":"test","telemetry":{"ram":25}})
+            self.assertEqual(reply.status_code,200)
+            self.assertIsNone(reply.json["command"])
+            fields={"auth_date":str(int(time.time())),"user":json.dumps({"id":42})}
+            key=hmac.new(b"WebAppData",b"test-bot",hashlib.sha256).digest()
+            fields["hash"]=hmac.new(key,"\n".join(k+"="+fields[k] for k in sorted(fields)).encode(),hashlib.sha256).hexdigest()
+            hdr={"X-Telegram-Init-Data":urlencode(fields)}
+            self.assertEqual(client.get("/pc/status",headers=hdr).json["online"],True)
+            self.assertEqual(client.post("/pc/action",headers=hdr,json={"action":"shutdown"}).status_code,400)
+            self.assertEqual(client.post("/pc/action",headers=hdr,json={"action":"volume_set","data":{"percent":50}}).status_code,200)
+            command=client.post("/pc/agent/poll",headers={"X-Agent-Token":"test-agent"},json={"boot_id":"test","telemetry":{"ram":25}}).json["command"]
+            self.assertEqual(command["action"],"volume_set")
+            self.assertEqual(command["data"]["percent"],50)
+
+if __name__=="__main__":unittest.main()
