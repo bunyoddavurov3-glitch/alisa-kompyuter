@@ -439,6 +439,9 @@ def unlink():
     return jsonify({"request_id": request_id()})
 
 
+from pc_control import register as register_pc_control
+register_pc_control(app)
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     print("=" * 60)
