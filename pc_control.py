@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from urllib.parse import parse_qsl, quote
 import requests
 from flask import Blueprint, jsonify, request, send_from_directory
+import logging
+log=logging.getLogger(__name__)
 
 def telegram_user(raw, token, allowed, now=None):
     if not raw or not token or len(raw)>16384:
@@ -30,7 +32,7 @@ def telegram_user(raw, token, allowed, now=None):
         age = now - int(data["auth_date"])
         uid = str(json.loads(data["user"])["id"])
         return uid if -30 <= age <= 900 and uid in allowed else None
-    except (KeyError, ValueError, TypeError, OverflowError):
+    except (KeyError, ValueError, TypeError, OverflowError, UnicodeError):
         return None
 
 class Plug:
@@ -69,12 +71,8 @@ class Plug:
         with self.lock:
             if online(): return "already_online"
             if self.state(self.dedicated):
-                if not permit_cycle:
-                    raise ValueError("Rozetka yoqilgan; qayta ulashga alohida ruxsat kerak")
-                self.set(self.dedicated,False)
-                try: time.sleep(30)
-                finally: self.set(self.dedicated,True)
-            else: self.set(self.dedicated,True)
+                raise ValueError("Noutbuk rozetkasi allaqachon yoqilgan; avtomatik elektr uzilmaydi")
+            self.set(self.dedicated,True)
         return "power_requested"
 
 class Control:
@@ -82,6 +80,9 @@ class Control:
         self.path=path
         self.lock=threading.RLock()
         self.telemetry={}
+        self.last_alert={}
+        self.high_since={}
+        self.last_alert_check=0
         self.last_seen=0
         self.boot_id=""
         self.plug=Plug((os.getenv("SMART_HOME_API","") or os.getenv("YANDEX_IOT_TOKEN","")),os.getenv("SHARED_PLUG_ID",""),os.getenv("PC_WAKE_PLUG_ID",""))
@@ -132,6 +133,7 @@ class Control:
         if action=="pc_on": return self.plug.wake(self.online,data.get("permit_cycle",False))
         if action in {"plug_on","plug_off"}:
             if not self.plug.shared: raise ValueError("Umumiy rozetka sozlanmagan")
+            if data.get("confirm") is not True: raise ValueError("Tasdiqlash zarur")
             with self.plug.lock: self.plug.set(self.plug.shared,action=="plug_on")
             return "power_requested"
         if not self.online(): raise ValueError("Agent offline; buyruq navbatga qo'yilmadi")
@@ -173,10 +175,44 @@ class Control:
                     while datetime.fromtimestamp(due, timezone(timedelta(hours=5))).weekday()>=5: due+=86400
                 if due>time.time():
                     db.execute("INSERT INTO jobs(id,action,payload,due,state) VALUES(?,?,?,?,?)",(secrets.token_hex(12),row["action"],row["payload"],due,"pending"))
+    def notify(self, text):
+        if not self.bot_token or os.getenv("PC_ALERTS_ENABLED","1")!="1": return
+        for uid in self.allowed:
+            if not uid.isdecimal():continue
+            try:
+                r=requests.post("https://api.telegram.org/bot"+self.bot_token+"/sendMessage",json={"chat_id":int(uid),"text":text},timeout=5)
+                if not r.ok:log.warning("Telegram alert HTTP %s",r.status_code)
+            except requests.RequestException:log.warning("Telegram alert request failed")
+    def alerts(self):
+        now=time.time()
+        if now-self.last_alert_check<30:return
+        self.last_alert_check=now
+        if not self.online():
+            self.high_since.clear()
+            return
+        t=self.telemetry
+        cpu=t.get("cpu");ram=t.get("ram");temp=t.get("temperature")
+        battery=t.get("battery") or {}
+        def num(x):return type(x) in (int,float)
+        disks=t.get("disks") or []
+        low=[str(d.get("drive","Disk")) for d in disks if isinstance(d,dict) and num(d.get("total_gb")) and num(d.get("free_gb")) and d["total_gb"]>0 and d["free_gb"]/d["total_gb"]<0.1]
+        checks=[
+            ("RAM",num(ram) and ram>=90,300,"RAM 90% dan yuqori. Processlarni tekshiring."),
+            ("CPU",num(cpu) and cpu>=95,300,"CPU 95% dan yuqori. Processlarni tekshiring."),
+            ("temperature",num(temp) and temp>=90,60,"CPU harorati 90°C yoki yuqori."),
+            ("disk",bool(low),60,"Diskda joy kam: "+", ".join(low)),
+            ("battery",isinstance(battery,dict) and num(battery.get("percent")) and battery["percent"]<20 and battery.get("plugged") is False,60,"Batareya 20% dan past.")
+        ]
+        for key,active,delay,message in checks:
+            if not active:self.high_since.pop(key,None);continue
+            since=self.high_since.setdefault(key,now)
+            if now-since>=delay and now-self.last_alert.get(key,0)>3600:
+                self.last_alert[key]=now
+                self.notify("PC Control: "+message+" Hech qanday dastur avtomatik yopilmadi.")
     def worker(self):
         while True:
-            try:self.tick()
-            except Exception:pass
+            try:self.tick();self.alerts()
+            except Exception:log.warning("PC scheduler iteration failed")
             time.sleep(2)
 
 def register(app):
@@ -200,6 +236,9 @@ def register(app):
     @bp.get("/")
     def ui():
         return send_from_directory(os.path.join(os.path.dirname(__file__),"pc_web"),"index.html")
+    @bp.get("/ready")
+    def ready():
+        return jsonify(ok=True,agent_online=c.online(),bot_configured=bool(c.bot_token and c.allowed),iot_configured=bool(c.plug.token),wake_configured=c.status()["wake_configured"])
     @bp.get("/status")
     def status():
         if not user():return error("Ruxsat yo'q",401)
@@ -252,7 +291,7 @@ def register(app):
             c.boot_id=body["boot_id"];c.last_seen=time.time();c.telemetry=body["telemetry"]
             db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND (expires<? OR boot_id!=?)",(time.time(),c.boot_id))
             ack=body.get("ack")
-            if isinstance(ack,dict) and isinstance(ack.get("id"),str) and ack.get("state") in {"submitted","failed","completed"}:
+            if isinstance(ack,dict) and isinstance(ack.get("id"),str) and isinstance(ack.get("state"),str) and ack.get("state") in {"submitted","failed","completed"}:
                 db.execute("UPDATE commands SET state=? WHERE id=? AND state='sent' AND boot_id=?",(ack["state"],ack["id"],c.boot_id))
             row=db.execute("SELECT * FROM commands WHERE state='queued' AND boot_id=? ORDER BY created LIMIT 1",(c.boot_id,)).fetchone()
             if row:db.execute("UPDATE commands SET state='sent' WHERE id=?",(row["id"],))
@@ -262,7 +301,9 @@ def register(app):
         token=os.getenv("TELEGRAM_WEBHOOK_SECRET","")
         if not token or not secrets.compare_digest(request.headers.get("X-Telegram-Bot-Api-Secret-Token",""),token):return error("Ruxsat yo'q",401)
         body=request.get_json(silent=True) or {}
+        if not isinstance(body,dict):return error("Invalid payload")
         msg=body.get("message",{})
+        if not isinstance(msg,dict):return error("Invalid payload")
         uid=str(msg.get("from",{}).get("id",""))
         chat=msg.get("chat",{})
         if uid not in c.allowed or chat.get("type")!="private" or str(chat.get("id"))!=uid:return jsonify(ok=True)
@@ -271,7 +312,9 @@ def register(app):
         with c.db() as db:
             if not db.execute("INSERT OR IGNORE INTO updates VALUES(?,?)",(update_id,time.time())).rowcount:return jsonify(ok=True)
             db.execute("DELETE FROM updates WHERE seen<?",(time.time()-7*86400,))
-        cmd=msg.get("text","").strip()
+        cmd=msg.get("text","")
+        if not isinstance(cmd,str):return jsonify(ok=True)
+        cmd=cmd.strip()
         txt="PC Control: "+("ONLINE" if c.online() else "OFFLINE / noma'lum")
         parts=cmd.split()
         op=parts[0].split("@")[0] if parts else ""
@@ -300,6 +343,7 @@ def register(app):
             try:requests.post("https://api.telegram.org/bot"+c.bot_token+"/sendMessage",json=out,timeout=8).raise_for_status()
             except requests.RequestException:pass
         return jsonify(ok=True)
+    app.extensions["pc_control"]=c
     app.register_blueprint(bp)
     def bot_setup():
         if os.getenv("TELEGRAM_AUTO_SETUP")!="1" or not c.bot_token:return
@@ -308,6 +352,9 @@ def register(app):
         if not url.startswith("https://") or not secret or not c.allowed:return
         try:
             prefix="https://api.telegram.org/bot"+c.bot_token
+            me=requests.get(prefix+"/getMe",timeout=10)
+            print("Telegram getMe",me.status_code,bool(me.json().get("ok")),flush=True)
+            if not me.ok or not me.json().get("ok"):return
             for method,data in [
                 ("setWebhook",{"url":url+"/pc/telegram","secret_token":secret,"allowed_updates":["message"]}),
                 ("setChatMenuButton",{"menu_button":{"type":"web_app","text":"PC Control","web_app":{"url":url+"/pc/"}}}),
@@ -317,3 +364,10 @@ def register(app):
         except Exception: print("Telegram setup failed; verify token",flush=True)
     threading.Thread(target=c.worker,daemon=True,name="pc-scheduler").start()
     threading.Thread(target=bot_setup,daemon=True,name="telegram-setup").start()
+    def iot_check():
+        if not c.plug.token:return
+        try:
+            data=c.plug.call("GET","user/info")
+            print("Yandex IoT read check OK; devices:",len(data.get("devices",[])),flush=True)
+        except Exception: print("Yandex IoT read check failed; verify SMART_HOME_API",flush=True)
+    threading.Thread(target=iot_check,daemon=True,name="iot-check").start()

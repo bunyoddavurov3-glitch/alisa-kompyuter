@@ -36,3 +36,14 @@ class TestSafety(unittest.TestCase):
             with Control(path).db() as db:
                 self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",(jid,)).fetchone()[0],"pending")
 if __name__=="__main__":unittest.main()
+
+class TestNewSafety(unittest.TestCase):
+    def test_dedicated_already_on_never_cycled(self):
+        p=Plug("token","shared","dedicated");p.state=Mock(return_value=True);p.set=Mock()
+        with self.assertRaises(ValueError):p.wake(lambda:False,True)
+        p.set.assert_not_called()
+    def test_shared_requires_explicit_confirmation(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(os.path.join(d,"db"));c.plug.shared="shared";c.plug.set=Mock()
+            with self.assertRaises(ValueError):c.execute("plug_off",{})
+            c.plug.set.assert_not_called()

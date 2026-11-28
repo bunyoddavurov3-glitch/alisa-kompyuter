@@ -8,7 +8,7 @@ import hashlib
 import hmac
 from collections import deque
 from urllib.parse import urlencode
-from flask import Flask, request, jsonify, redirect
+from flask import Flask, request, jsonify, redirect, render_template_string
 
 app = Flask(__name__)
 
@@ -124,6 +124,8 @@ def queue_command(command, **extra):
     item = {"command": command, "created_at": time.time()}
     item.update(extra)
     with QUEUE_LOCK:
+        while COMMAND_QUEUE and time.time()-COMMAND_QUEUE[0]["created_at"]>30: COMMAND_QUEUE.popleft()
+        if len(COMMAND_QUEUE)>=64: COMMAND_QUEUE.popleft()
         COMMAND_QUEUE.append(item)
     print(f"Yandex: {command} buyrug'i navbatga qo'shildi", flush=True)
 
@@ -166,24 +168,43 @@ def health():
     return jsonify({"status": "ok", "device": DEVICE_ID, "agent_online": agent_is_online(), "timer_active": remaining is not None, "timer_remaining_seconds": remaining or 0, "timer_minutes": minutes or 0})
 
 
-@app.route("/oauth/authorize", methods=["GET"])
+@app.route("/oauth/authorize", methods=["GET","POST"])
 def oauth_authorize():
-    if request.args.get("response_type") != "code":
+    # Existing signed access/refresh tokens remain valid. New linking requires owner consent.
+    args=request.values
+    if args.get("response_type") != "code":
         return oauth_error("unsupported_response_type")
-    if request.args.get("client_id") != CLIENT_ID:
+    if args.get("client_id") != CLIENT_ID:
         return oauth_error("invalid_client", 401)
-    redirect_uri = request.args.get("redirect_uri")
-    if not redirect_uri:
-        return oauth_error("invalid_request")
-    requested_scope = request.args.get("scope", "")
-    state = request.args.get("state", "")
-    code = make_code()
-    AUTH_CODES[code] = {"client_id": CLIENT_ID, "scope": requested_scope, "redirect_uri": redirect_uri, "created_at": time.time()}
-    params = {"code": code, "client_id": CLIENT_ID, "scope": requested_scope}
-    if state:
-        params["state"] = state
-    separator = "&" if "?" in redirect_uri else "?"
-    return redirect(redirect_uri + separator + urlencode(params))
+    redirect_uri=args.get("redirect_uri")
+    if redirect_uri!="https://social.yandex.net/broker/redirect":
+        return oauth_error("invalid_redirect_uri")
+    pin=os.getenv("OAUTH_LINK_PIN","")
+    if not pin:
+        return oauth_error("New account linking disabled; configure OAUTH_LINK_PIN",403)
+    if request.method=="GET":
+        html="""<!doctype html><meta charset=utf-8><title>PC Control</title>
+        <h2>Alisa — egasi tasdiqlashi</h2><form method=post action="/oauth/authorize">
+        {% for k,v in args.items() %}<input type=hidden name="{{k}}" value="{{v}}">{% endfor %}
+        <label>Maxfiy ulash kaliti <input type=password name=owner_pin required autocomplete=current-password></label>
+        <button>Ulash</button></form>"""
+        response=app.make_response(render_template_string(html,args={k:args.get(k,"") for k in ("client_id","response_type","redirect_uri","state","scope")}))
+        response.headers["Cache-Control"]="no-store"
+        response.headers["X-Frame-Options"]="DENY"
+        return response
+    if not secrets.compare_digest(args.get("owner_pin","").encode(),pin.encode()):
+        return oauth_error("access_denied",403)
+    requested_scope=args.get("scope","")
+    state=args.get("state","")
+    now=time.time()
+    for old,value in list(AUTH_CODES.items()):
+        if now-value["created_at"]>600:AUTH_CODES.pop(old,None)
+    if len(AUTH_CODES)>=128:return oauth_error("temporarily_unavailable",503)
+    code=make_code()
+    AUTH_CODES[code]={"client_id":CLIENT_ID,"scope":requested_scope,"redirect_uri":redirect_uri,"created_at":now}
+    params={"code":code,"client_id":CLIENT_ID,"scope":requested_scope}
+    if state:params["state"]=state
+    return redirect(redirect_uri+"?"+urlencode(params))
 
 
 @app.route("/oauth/token", methods=["POST"])
@@ -197,13 +218,13 @@ def oauth_token():
             client_id, client_secret = basic.username or "", basic.password or ""
     if client_id != CLIENT_ID:
         return oauth_error("invalid_client", 401)
-    if CLIENT_SECRET and client_secret != CLIENT_SECRET:
+    if not CLIENT_SECRET or not secrets.compare_digest(client_secret.encode(),CLIENT_SECRET.encode()):
         return oauth_error("invalid_client", 401)
 
     if grant_type == "authorization_code":
         code = request.form.get("code", "")
         data = AUTH_CODES.pop(code, None)
-        if not data or time.time() - data["created_at"] > 600:
+        if not data or time.time() - data["created_at"] > 600 or (request.form.get("redirect_uri") and request.form.get("redirect_uri") != data["redirect_uri"]):
             return oauth_error("invalid_grant")
         user_id = "windows_user"
         scope = data.get("scope", "")
@@ -320,6 +341,13 @@ def device_action():
                         return action_response(device_id, ctype, instance, "ERROR", "DEVICE_UNREACHABLE", "Windows agent ishlamayapti yoki kompyuter ulanmagan")
                     queue_command("shutdown")
                     return action_response(device_id, ctype, instance, "DONE")
+                control=app.extensions.get("pc_control")
+                if control:
+                    try:
+                        control.execute("pc_on",{})
+                        return action_response(device_id,ctype,instance,"DONE")
+                    except Exception:
+                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Alohida PC rozetkasi o'chirilgan holatda sozlanishi kerak")
                 return action_response(device_id, ctype, instance, "ERROR", "INVALID_ACTION", "Kompyuterni masofadan yoqish hozircha qo'llab-quvvatlanmaydi")
 
             if ctype == "devices.capabilities.toggle" and instance == "mute":
@@ -381,6 +409,7 @@ def agent_poll():
         return jsonify({"ok": False, "error": "Ruxsat berilmadi"}), 401
     LAST_AGENT_POLL = time.time()
     with QUEUE_LOCK:
+        while COMMAND_QUEUE and time.time()-COMMAND_QUEUE[0]["created_at"]>30: COMMAND_QUEUE.popleft()
         command = COMMAND_QUEUE.popleft() if COMMAND_QUEUE else None
     if command is None:
         return jsonify({"ok": True, "command": None, "agent_online": True})
