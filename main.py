@@ -493,7 +493,8 @@ def local_command():
             item["count"] = max(1, min(100, int(data.get("count", 1))))
         except (TypeError, ValueError):
             item["count"] = 1
-    queue_command(command,**{k:v for k,v in item.items() if k not in ("command","created_at")})
+    if not queue_command(command,**{k:v for k,v in item.items() if k not in ("command","created_at")}):
+        return jsonify({"ok":False,"error":"Agent bilan aloqa yo‘q"}),409
     return jsonify({"ok": True})
 
 

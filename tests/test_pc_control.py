@@ -190,4 +190,27 @@ class TestMediaCommands(unittest.TestCase):
             with patch.object(c.signal,"wait_for",return_value=False):
                 client.post("/pc/agent/poll",headers=hdr,json={"boot_id":"test","protocol":3,"telemetry":{},"ack":{"id":cid,"state":"submitted"}})
             with c.db() as db:self.assertEqual(db.execute("SELECT state FROM commands WHERE id=?",(cid,)).fetchone()[0],"submitted")
+
+
+class TestAlisaMedia(unittest.TestCase):
+    def test_pause_boolean_and_offline(self):
+        import importlib
+        from unittest.mock import patch
+        with patch.dict(os.environ,{"PC_CONTROL_ENABLED":"0"}):
+            main=importlib.import_module("main")
+        c=Mock()
+        c.online.return_value=True
+        c.telemetry={"agent_version":"3.1"}
+        c.validate.side_effect=lambda a,d:d
+        client=main.app.test_client()
+        with patch.dict(main.app.extensions,{"pc_control":c}),patch.object(main,"check_access_token",return_value=(True,"test")):
+            for value,action in [(True,"pause"),(False,"play")]:
+                r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.DEVICE_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":value}}]}]}})
+                self.assertEqual(r.status_code,200)
+                c.execute.assert_called_with(action,{})
+            c.online.return_value=False
+            c.execute.reset_mock()
+            r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.DEVICE_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":True}}]}]}})
+            self.assertIn("DEVICE_UNREACHABLE",r.get_data(as_text=True))
+            c.execute.assert_not_called()
 if __name__=="__main__":unittest.main()

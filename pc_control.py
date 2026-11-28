@@ -309,6 +309,7 @@ def register(app):
         c.touch()
         with c.db() as db:
             db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND expires<?",(time.time(),))
+            db.execute("UPDATE commands SET state='uncertain' WHERE state='sent' AND created<?",(time.time()-120,))
             db.execute("DELETE FROM commands WHERE created<?",(time.time()-30*86400,))
             jobs=[]
             for row in db.execute("SELECT id,action,due,state,note,payload FROM jobs ORDER BY CASE WHEN state='pending' THEN 0 ELSE 1 END, CASE WHEN state='pending' THEN due ELSE -due END LIMIT 100"):
@@ -380,7 +381,7 @@ def register(app):
                 row=db.execute("SELECT action FROM commands WHERE id=? AND state='sent' AND boot_id=?",(ack["id"],boot)).fetchone()
                 if row:
                     db.execute("UPDATE commands SET state=? WHERE id=?",(ack["state"],ack["id"]))
-                    log.info("Agent ACK: %s %s",row["action"],ack["state"])
+                    print("Agent ACK:",row["action"],ack["state"],flush=True)
         def take():
             with c.db() as db:
                 if c.boot_id!=boot:return None
