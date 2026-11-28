@@ -387,9 +387,12 @@ def register(app):
         with c.signal:gen=c.generation
         command=take()
         if protocol==3 and command is None:
+            maximum=2 if mode=="active" else 25
+            wanted=body.get("wait_seconds",maximum)
+            if type(wanted) not in (int,float) or not 0.2<=wanted<=25:wanted=maximum
             with c.signal:
                 if gen==c.generation:
-                    c.signal.wait_for(lambda:c.generation!=gen,timeout=2 if mode=="active" else 25)
+                    c.signal.wait_for(lambda:c.generation!=gen,timeout=min(maximum,wanted))
             command=take()
         if protocol==3 and c.boot_id==boot:c.last_seen=time.time()
         new_mode=c.effective_mode()

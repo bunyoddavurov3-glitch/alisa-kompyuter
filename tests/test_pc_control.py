@@ -129,4 +129,36 @@ class TestSmartConnection(unittest.TestCase):
             r=app.test_client().post("/pc/agent/poll",headers={"X-Agent-Token":"test-agent"},json={"boot_id":"test","telemetry":{"ram":25},"protocol":3})
             self.assertEqual(r.status_code,200);self.assertEqual(r.json["protocol"],3)
             self.assertEqual(r.json["command"]["action"],"volume_set");self.assertEqual(r.json["command"]["data"]["percent"],40)
+
+
+class TestLongPolling(unittest.TestCase):
+    def test_wait_cap_and_preserve_telemetry(self):
+        from flask import Flask
+        from unittest.mock import patch
+        from pc_control import register
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"PC_CONTROL_ENABLED":"1","PC_CONTROL_DB":os.path.join(d,"test.db"),"AGENT_SECRET":"test-agent"}), patch("pc_control.threading.Thread.start"):
+            app=Flask("wait");register(app);c=app.extensions["pc_control"]
+            hdr={"X-Agent-Token":"test-agent"}
+            client=app.test_client()
+            data={"boot_id":"test","protocol":3,"telemetry":{"ram":42},"wait_seconds":0.2}
+            with patch.object(c.signal,"wait_for",return_value=False) as wait:
+                r=client.post("/pc/agent/poll",headers=hdr,json=data)
+                self.assertEqual(r.status_code,200)
+                self.assertEqual(wait.call_args.kwargs["timeout"],0.2)
+            with patch.object(c.signal,"wait_for",return_value=False):
+                client.post("/pc/agent/poll",headers=hdr,json={"boot_id":"test","protocol":3,"telemetry":{},"wait_seconds":0.2})
+            self.assertEqual(c.telemetry,{"ram":42})
+    def test_expired_command_not_delivered(self):
+        from flask import Flask
+        from unittest.mock import patch
+        from pc_control import register
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"PC_CONTROL_ENABLED":"1","PC_CONTROL_DB":os.path.join(d,"test.db"),"AGENT_SECRET":"test-agent"}), patch("pc_control.threading.Thread.start"):
+            app=Flask("expiry");register(app);c=app.extensions["pc_control"]
+            c.boot_id="test";c.last_seen=time.time()
+            c.execute("shutdown",{})
+            with c.db() as db:db.execute("UPDATE commands SET expires=?",(time.time()-1,))
+            with patch.object(c.signal,"wait_for",return_value=False):
+                r=app.test_client().post("/pc/agent/poll",headers={"X-Agent-Token":"test-agent"},json={"boot_id":"test","protocol":3,"telemetry":{}})
+            self.assertIsNone(r.json["command"])
+            with c.db() as db:self.assertEqual(db.execute("SELECT state FROM commands").fetchone()[0],"expired")
 if __name__=="__main__":unittest.main()
