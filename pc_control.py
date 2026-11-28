@@ -44,7 +44,7 @@ class Plug:
                              headers={"Authorization":"Bearer "+self.token}, json=body, timeout=8)
         r.raise_for_status()
         data=r.json()
-        if data.get("status") != "ok":
+        if str(data.get("status","")).lower() != "ok":
             raise RuntimeError("Yandex API xatosi")
         return data
     def state(self, device):
@@ -84,9 +84,9 @@ class Control:
         self.telemetry={}
         self.last_seen=0
         self.boot_id=""
-        self.plug=Plug(os.getenv("YANDEX_IOT_TOKEN",""),os.getenv("SHARED_PLUG_ID",""),os.getenv("PC_WAKE_PLUG_ID",""))
-        self.allowed={x.strip() for x in os.getenv("TELEGRAM_ALLOWED_IDS","").split(",") if x.strip()}
-        self.bot_token=os.getenv("TELEGRAM_BOT_TOKEN","")
+        self.plug=Plug((os.getenv("SMART_HOME_API","") or os.getenv("YANDEX_IOT_TOKEN","")),os.getenv("SHARED_PLUG_ID",""),os.getenv("PC_WAKE_PLUG_ID",""))
+        self.allowed={x.strip() for x in (os.getenv("ADMIN_ID","") or os.getenv("TELEGRAM_ALLOWED_IDS","")).split(",") if x.strip()}
+        self.bot_token=os.getenv("BOT_TOKEN","") or os.getenv("TELEGRAM_BOT_TOKEN","")
         self.agent_token=os.getenv("AGENT_SECRET","")
         with self.db() as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, action TEXT NOT NULL, payload TEXT NOT NULL, due REAL NOT NULL, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
@@ -112,7 +112,8 @@ class Control:
                 "wake_configured":bool(self.plug.token and self.plug.dedicated and self.plug.dedicated!=self.plug.shared)}
     def validate(self, action, data):
         if not isinstance(data,dict): raise ValueError("Noto'g'ri parametr")
-        if action in {"shutdown","restart","sleep","hibernate","play_pause","next","previous","stop","mute","unmute","analyze"}:
+        if not isinstance(action,str): raise ValueError("Invalid action")
+        if action in {"shutdown","restart","sleep","hibernate","play_pause","next","previous","stop","mute","unmute","analyze","cancel_shutdown"}:
             if action in {"shutdown","restart","sleep","hibernate"} and data.get("confirm") is not True:
                 raise ValueError("Tasdiqlash zarur")
             return {}
@@ -124,7 +125,7 @@ class Control:
             if data.get("confirm") is not True: raise ValueError("Umumiy rozetka boshqa qurilmalarga ham ta'sir qiladi; tasdiqlang")
             return {"confirm":True}
         if action=="pc_on":
-            return {"permit_cycle":data.get("permit_cycle") is True}
+            return {"permit_cycle":False}  # offline is not proof of shutdown
         raise ValueError("Noma'lum buyruq")
     def execute(self, action, data):
         # Only validated, enumerated operations reach local agent.
@@ -137,9 +138,11 @@ class Control:
         with self.db() as db:
             db.execute("INSERT INTO commands VALUES(?,?,?,?,?,?,?)",(secrets.token_hex(16),action,json.dumps(data),time.time()+25,"queued",self.boot_id,time.time()))
         return "queued"
-    def schedule(self,action,data,due):
-        if action not in {"pc_on","shutdown","plug_on","plug_off"}: raise ValueError("Bu amal rejalashtirilmaydi")
+    def schedule(self,action,data,due,repeat="once"):
+        if not isinstance(action,str) or action not in {"pc_on","shutdown","plug_on","plug_off"}: raise ValueError("Bu amal rejalashtirilmaydi")
         payload=self.validate(action,data)
+        if repeat not in ("once","daily","weekdays","weekly"): raise ValueError("Takrorlash noto'g'ri")
+        payload["_repeat"]=repeat
         if type(due) not in (int,float) or not time.time()+5<=due<=time.time()+366*86400: raise ValueError("Vaqt noto'g'ri")
         if action=="pc_on" and not self.status()["wake_configured"]: raise ValueError("Alohida rozetka sozlanmagan")
         if action.startswith("plug_") and not self.status()["shared_plug_configured"]: raise ValueError("Umumiy rozetka sozlanmagan")
@@ -159,7 +162,17 @@ class Control:
             state,note="dispatched",result
         except Exception:
             state,note="failed","Buyruq bajarilmadi yoki tasdiqlanmadi"
-        with self.db() as db:db.execute("UPDATE jobs SET state=?,note=? WHERE id=?",(state,note,row["id"]))
+        with self.db() as db:
+            db.execute("UPDATE jobs SET state=?,note=? WHERE id=?",(state,note,row["id"]))
+            payload=json.loads(row["payload"])
+            repeat=payload.get("_repeat","once")
+            if repeat!="once" and state=="dispatched":
+                from datetime import datetime, timezone, timedelta
+                due=row["due"]+(604800 if repeat=="weekly" else 86400)
+                if repeat=="weekdays":
+                    while datetime.fromtimestamp(due, timezone(timedelta(hours=5))).weekday()>=5: due+=86400
+                if due>time.time():
+                    db.execute("INSERT INTO jobs(id,action,payload,due,state) VALUES(?,?,?,?,?)",(secrets.token_hex(12),row["action"],row["payload"],due,"pending"))
     def worker(self):
         while True:
             try:self.tick()
@@ -191,6 +204,8 @@ def register(app):
     def status():
         if not user():return error("Ruxsat yo'q",401)
         with c.db() as db:
+            db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND expires<?",(time.time(),))
+            db.execute("DELETE FROM commands WHERE created<?",(time.time()-30*86400,))
             jobs=[dict(x) for x in db.execute("SELECT id,action,due,state,note FROM jobs ORDER BY due DESC LIMIT 50")]
             commands=[dict(x) for x in db.execute("SELECT id,action,state,created FROM commands ORDER BY created DESC LIMIT 10")]
         return jsonify(ok=True,**c.status(),jobs=jobs,commands=commands)
@@ -202,12 +217,24 @@ def register(app):
         try:return jsonify(ok=True,result=c.execute(body.get("action"),c.validate(body.get("action"),body.get("data",{}))))
         except ValueError as e:return error(str(e))
         except Exception:return error("Buyruq tasdiqlanmadi",502)
+    @bp.get("/devices")
+    def devices():
+        if not user():return error("Ruxsat yo'q",401)
+        try:
+            result=c.plug.call("GET","user/info")
+            return jsonify(ok=True,devices=[{"id":d.get("id"),"name":d.get("name"),"type":d.get("type")} for d in result.get("devices",[])])
+        except Exception:return error("Yandex token yoki ruxsatlarni tekshiring",502)
+    @bp.get("/plug")
+    def plug_status():
+        if not user():return error("Ruxsat yo'q",401)
+        try:return jsonify(ok=True,on=c.plug.state(c.plug.shared))
+        except Exception:return error("Rozetka holati olinmadi",502)
     @bp.post("/schedule")
     def schedule():
         if not user():return error("Ruxsat yo'q",401)
         body=request.get_json(silent=True)
         if not isinstance(body,dict):return error("Noto'g'ri JSON")
-        try:return jsonify(ok=True,id=c.schedule(body.get("action"),body.get("data",{}),body.get("due")))
+        try:return jsonify(ok=True,id=c.schedule(body.get("action"),body.get("data",{}),body.get("due"),body.get("repeat","once")))
         except ValueError as e:return error(str(e))
     @bp.post("/schedule/<jid>/cancel")
     def cancel(jid):
@@ -246,13 +273,47 @@ def register(app):
             db.execute("DELETE FROM updates WHERE seen<?",(time.time()-7*86400,))
         cmd=msg.get("text","").strip()
         txt="PC Control: "+("ONLINE" if c.online() else "OFFLINE / noma'lum")
+        parts=cmd.split()
+        op=parts[0].split("@")[0] if parts else ""
+        if op=="/status" and c.online():
+            t=c.telemetry
+            txt+="\nCPU: "+str(t.get("cpu","—"))+"%\nRAM: "+str(t.get("ram","—"))+"%"
+        actions={"/off":"shutdown","/restart":"restart","/on":"pc_on","/play":"play_pause","/next":"next","/prev":"previous","/mute":"mute","/unmute":"unmute","/cancel":"cancel_shutdown"}
+        if op in actions or op=="/volume":
+            try:
+                action=actions.get(op,"volume_set")
+                data={"confirm":True}
+                if op in ("/off","/restart") and parts[1:]!=["yes"]:
+                    raise ValueError("Tasdiqlash: "+op+" yes")
+                if op=="/volume": data={"percent":int(parts[1])}
+                txt=c.execute(action,c.validate(action,data))
+            except (ValueError,IndexError) as exc:txt=str(exc)
+            except Exception:txt="Buyruq bajarilmadi"
+        elif op in ("/start","/help"):
+            txt+="\n/status /on /off yes /restart yes /cancel /play /next /prev /mute /unmute /volume 50\nRozetka va taymerlar Mini App ichida."
         url=os.getenv("PC_PUBLIC_URL","").rstrip("/")+"/pc/"
         out={"chat_id":chat["id"],"text":txt}
         if url.startswith("https://"):
             out["reply_markup"]={"inline_keyboard":[[{"text":"Boshqaruv paneli","web_app":{"url":url}}]]}
-        if cmd.startswith(("/start","/status","/panel")) and c.bot_token:
+        if op in actions or op in ("/start","/status","/panel","/help","/volume"):
+            if not c.bot_token:return jsonify(ok=True)
             try:requests.post("https://api.telegram.org/bot"+c.bot_token+"/sendMessage",json=out,timeout=8).raise_for_status()
             except requests.RequestException:pass
         return jsonify(ok=True)
     app.register_blueprint(bp)
+    def bot_setup():
+        if os.getenv("TELEGRAM_AUTO_SETUP")!="1" or not c.bot_token:return
+        url=os.getenv("PC_PUBLIC_URL","").rstrip("/")
+        secret=os.getenv("TELEGRAM_WEBHOOK_SECRET","")
+        if not url.startswith("https://") or not secret or not c.allowed:return
+        try:
+            prefix="https://api.telegram.org/bot"+c.bot_token
+            for method,data in [
+                ("setWebhook",{"url":url+"/pc/telegram","secret_token":secret,"allowed_updates":["message"]}),
+                ("setChatMenuButton",{"menu_button":{"type":"web_app","text":"PC Control","web_app":{"url":url+"/pc/"}}}),
+                ("setMyCommands",{"commands":[{"command":"start","description":"Boshqaruv paneli"},{"command":"status","description":"Holat"},{"command":"on","description":"Yoqish"},{"command":"off","description":"O'chirish: /off yes"},{"command":"cancel","description":"O'chirishni bekor qilish"}]})]:
+                response=requests.post(prefix+"/"+method,json=data,timeout=10)
+                print("Telegram setup",method,response.status_code, bool(response.json().get("ok")),flush=True)
+        except Exception: print("Telegram setup failed; verify token",flush=True)
     threading.Thread(target=c.worker,daemon=True,name="pc-scheduler").start()
+    threading.Thread(target=bot_setup,daemon=True,name="telegram-setup").start()

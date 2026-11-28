@@ -1,0 +1,5 @@
+Flask==3.1.1
+requests>=2.32,<3
+psutil>=6,<8
+pycaw>=20251023
+comtypes>=1.4,<2
