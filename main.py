@@ -45,7 +45,8 @@ def request_id():
 
 
 def agent_is_online():
-    return LAST_AGENT_POLL > 0 and (time.time() - LAST_AGENT_POLL) < 15
+    control=app.extensions.get("pc_control")
+    return bool(control and control.online()) or (LAST_AGENT_POLL > 0 and (time.time() - LAST_AGENT_POLL) < 15)
 
 
 def _b64(data: bytes) -> str:
@@ -127,6 +128,8 @@ def queue_command(command, **extra):
         while COMMAND_QUEUE and time.time()-COMMAND_QUEUE[0]["created_at"]>30: COMMAND_QUEUE.popleft()
         if len(COMMAND_QUEUE)>=64: COMMAND_QUEUE.popleft()
         COMMAND_QUEUE.append(item)
+    control=app.extensions.get("pc_control")
+    if control:control.touch();control.wake_poll()
     print(f"Yandex: {command} buyrug'i navbatga qo'shildi", flush=True)
 
 
@@ -458,8 +461,7 @@ def local_command():
             item["count"] = max(1, min(100, int(data.get("count", 1))))
         except (TypeError, ValueError):
             item["count"] = 1
-    with QUEUE_LOCK:
-        COMMAND_QUEUE.append(item)
+    queue_command(command,**{k:v for k,v in item.items() if k not in ("command","created_at")})
     return jsonify({"ok": True})
 
 
@@ -470,6 +472,14 @@ def unlink():
 
 from pc_control import register as register_pc_control
 register_pc_control(app)
+
+def take_legacy_command():
+    with QUEUE_LOCK:
+        while COMMAND_QUEUE and time.time()-COMMAND_QUEUE[0]["created_at"]>30:COMMAND_QUEUE.popleft()
+        return COMMAND_QUEUE.popleft() if COMMAND_QUEUE else None
+
+if app.extensions.get("pc_control"):
+    app.extensions["pc_control"].legacy_take=take_legacy_command
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))

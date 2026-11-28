@@ -101,4 +101,32 @@ class TestPlugSchedule(unittest.TestCase):
             with c.db() as db:db.execute("UPDATE jobs SET due=? WHERE id=?",(time.time()-1,jid))
             c.tick();c.plug.set.assert_called_once_with("shared",True)
             with c.db() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0],1)
+
+
+class TestSmartConnection(unittest.TestCase):
+    def test_mode_persist_and_auto(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=os.path.join(d,"db");c=Control(path)
+            self.assertEqual(c.effective_mode(),"standby")
+            c.touch();self.assertEqual(c.effective_mode(),"active")
+            c.last_activity=time.time()-301;self.assertEqual(c.effective_mode(),"eco")
+            c.last_activity=time.time()-901;self.assertEqual(c.effective_mode(),"standby")
+            c.set_mode("standby");c.touch();self.assertEqual(c.effective_mode(),"standby")
+            self.assertEqual(Control(path).mode,"standby")
+            with self.assertRaises(ValueError):c.set_mode("invalid")
+    def test_protocol_online_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(os.path.join(d,"db"));c.boot_id="test";c.last_seen=time.time()-45
+            self.assertFalse(c.online());c.protocol=3;self.assertTrue(c.online())
+            c.last_seen=time.time()-80;self.assertFalse(c.online())
+    def test_unified_legacy_delivery(self):
+        from flask import Flask
+        from unittest.mock import patch
+        from pc_control import register
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"PC_CONTROL_ENABLED":"1","PC_CONTROL_DB":os.path.join(d,"test.db"),"AGENT_SECRET":"test-agent"}), patch("pc_control.threading.Thread.start"):
+            app=Flask("test3");register(app);c=app.extensions["pc_control"]
+            c.legacy_take=Mock(return_value={"command":"volume_set","percent":40,"created_at":time.time()})
+            r=app.test_client().post("/pc/agent/poll",headers={"X-Agent-Token":"test-agent"},json={"boot_id":"test","telemetry":{"ram":25},"protocol":3})
+            self.assertEqual(r.status_code,200);self.assertEqual(r.json["protocol"],3)
+            self.assertEqual(r.json["command"]["action"],"volume_set");self.assertEqual(r.json["command"]["data"]["percent"],40)
 if __name__=="__main__":unittest.main()

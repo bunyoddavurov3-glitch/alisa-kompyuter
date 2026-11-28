@@ -79,6 +79,14 @@ class Control:
     def __init__(self, path):
         self.path=path
         self.lock=threading.RLock()
+        self.signal=threading.Condition()
+        self.generation=0
+        self.last_activity=0
+        self.protocol=2
+        self.sample_seen=0
+        self.connection_state=None
+        self.connection_changed=0
+        self.legacy_take=lambda:None
         self.telemetry={}
         self.last_alert={}
         self.high_since={}
@@ -93,10 +101,13 @@ class Control:
         with self.db() as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, action TEXT NOT NULL, payload TEXT NOT NULL, due REAL NOT NULL, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, action TEXT NOT NULL, payload TEXT NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL, boot_id TEXT NOT NULL, created REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY, seen REAL NOT NULL);""")
+            CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY, seen REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);""")
             # Never repeat a potentially executed physical action after a crash.
             db.execute("UPDATE jobs SET state='uncertain', note='server restarted during execution' WHERE state='running'")
             db.execute("UPDATE commands SET state='uncertain' WHERE state='sent'")
+            row=db.execute("SELECT value FROM settings WHERE key='connection_mode'").fetchone()
+            self.mode=row[0] if row and row[0] in {"auto","active","eco","standby"} else "auto"
     @contextmanager
     def db(self):
         with self.lock:
@@ -105,10 +116,29 @@ class Control:
             try:
                 with db: yield db
             finally: db.close()
+    def wake_poll(self):
+        with self.signal:
+            self.generation+=1
+            self.signal.notify_all()
+    def effective_mode(self):
+        if self.mode!="auto":return self.mode
+        age=time.time()-self.last_activity
+        return "active" if age<300 else "eco" if age<900 else "standby"
+    def touch(self):
+        before=self.effective_mode()
+        self.last_activity=time.time()
+        if before!=self.effective_mode():self.wake_poll()
+    def set_mode(self,mode):
+        if not isinstance(mode,str) or mode not in {"auto","active","eco","standby"}:raise ValueError("Noto'g'ri rejim")
+        with self.db() as db:
+            db.execute("INSERT INTO settings VALUES('connection_mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(mode,))
+            self.mode=mode
+        self.touch()
+        self.wake_poll()
     def online(self):
-        return time.time()-self.last_seen < 30 and bool(self.boot_id)
+        return time.time()-self.last_seen < (75 if self.protocol==3 else 30) and bool(self.boot_id)
     def status(self):
-        return {"online":self.online(),"last_seen":self.last_seen or None,
+        return {"online":self.online(),"last_seen":self.last_seen or None,"sample_seen":self.sample_seen or None,"mode":self.mode,"effective_mode":self.effective_mode(),"agent_protocol":self.protocol,
                 "telemetry":self.telemetry if self.online() else {},
                 "shared_plug_configured":bool(self.plug.token and self.plug.shared),
                 "wake_configured":bool(self.plug.token and self.plug.dedicated and self.plug.dedicated!=self.plug.shared)}
@@ -143,8 +173,10 @@ class Control:
                 except Exception:pass
             return "power_requested"
         if not self.online(): raise ValueError("Agent offline; buyruq navbatga qo'yilmadi")
+        self.touch()
         with self.db() as db:
             db.execute("INSERT INTO commands VALUES(?,?,?,?,?,?,?)",(secrets.token_hex(16),action,json.dumps(data),time.time()+25,"queued",self.boot_id,time.time()))
+        self.wake_poll()
         return "queued"
     def schedule(self,action,data,due,repeat="once"):
         if not isinstance(action,str) or action not in {"pc_on","shutdown","plug_on","plug_off"}: raise ValueError("Bu amal rejalashtirilmaydi")
@@ -200,9 +232,20 @@ class Control:
         now=time.time()
         if now-self.last_alert_check<30:return
         self.last_alert_check=now
+        if self.boot_id:
+            connected=self.online()
+            if self.connection_state is None:self.connection_state=connected
+            elif connected!=self.connection_state:
+                if not self.connection_changed:self.connection_changed=now
+                if now-self.connection_changed>=120:
+                    self.connection_state=connected
+                    self.connection_changed=0
+                    self.notify("PC Control: Agent bilan aloqa tiklandi." if connected else "PC Control: Agent offline. Internet, elektr yoki PC holati noma'lum.")
+            else:self.connection_changed=0
         if not self.online():
             self.high_since.clear()
             return
+        if now-self.sample_seen>120:return
         t=self.telemetry
         cpu=t.get("cpu");ram=t.get("ram");temp=t.get("temperature")
         battery=t.get("battery") or {}
@@ -255,6 +298,7 @@ def register(app):
     @bp.get("/status")
     def status():
         if not user():return error("Ruxsat yo'q",401)
+        c.touch()
         with c.db() as db:
             db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND expires<?",(time.time(),))
             db.execute("DELETE FROM commands WHERE created<?",(time.time()-30*86400,))
@@ -265,6 +309,14 @@ def register(app):
                 jobs.append(item)
             commands=[dict(x) for x in db.execute("SELECT id,action,state,created FROM commands ORDER BY created DESC LIMIT 10")]
         return jsonify(ok=True,**c.status(),jobs=jobs,commands=commands,integrations=c.integration_status)
+    @bp.post("/connection")
+    def connection():
+        if not user():return error("Ruxsat yo'q",401)
+        body=request.get_json(silent=True)
+        if not isinstance(body,dict):return error("Noto'g'ri JSON")
+        try:c.set_mode(body.get("mode"))
+        except ValueError as e:return error(str(e))
+        return jsonify(ok=True,mode=c.mode,effective_mode=c.effective_mode())
     @bp.post("/action")
     def action():
         if not user():return error("Ruxsat yo'q",401)
@@ -304,15 +356,44 @@ def register(app):
         if request.content_length is None or request.content_length>65536:return error("Payload too large",413)
         body=request.get_json(silent=True)
         if not isinstance(body,dict) or not isinstance(body.get("boot_id"),str) or not 1<=len(body["boot_id"])<=100 or not isinstance(body.get("telemetry"),dict):return error("Noto'g'ri ma'lumot")
+        protocol=3 if body.get("protocol")==3 else 2
+        boot=body["boot_id"]
         with c.db() as db:
-            c.boot_id=body["boot_id"];c.last_seen=time.time();c.telemetry=body["telemetry"]
-            db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND (expires<? OR boot_id!=?)",(time.time(),c.boot_id))
+            if c.boot_id!=boot:
+                c.telemetry={}
+                c.sample_seen=0
+            c.boot_id=boot;c.last_seen=time.time();c.protocol=protocol
+            if body["telemetry"]:
+                c.telemetry=body["telemetry"]
+                c.sample_seen=time.time()
+            db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND (expires<? OR boot_id!=?)",(time.time(),boot))
             ack=body.get("ack")
             if isinstance(ack,dict) and isinstance(ack.get("id"),str) and isinstance(ack.get("state"),str) and ack.get("state") in {"submitted","failed","completed"}:
-                db.execute("UPDATE commands SET state=? WHERE id=? AND state='sent' AND boot_id=?",(ack["state"],ack["id"],c.boot_id))
-            row=db.execute("SELECT * FROM commands WHERE state='queued' AND boot_id=? ORDER BY created LIMIT 1",(c.boot_id,)).fetchone()
-            if row:db.execute("UPDATE commands SET state='sent' WHERE id=?",(row["id"],))
-        return jsonify(ok=True,command={"id":row["id"],"action":row["action"],"data":json.loads(row["payload"]),"expires":row["expires"]} if row else None)
+                db.execute("UPDATE commands SET state=? WHERE id=? AND state='sent' AND boot_id=?",(ack["state"],ack["id"],boot))
+        def take():
+            with c.db() as db:
+                if c.boot_id!=boot:return None
+                db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND expires<?",(time.time(),))
+                row=db.execute("SELECT * FROM commands WHERE state='queued' AND boot_id=? ORDER BY created LIMIT 1",(boot,)).fetchone()
+                if row:
+                    db.execute("UPDATE commands SET state='sent' WHERE id=?",(row["id"],))
+                    return {"id":row["id"],"action":row["action"],"data":json.loads(row["payload"]),"expires":row["expires"]}
+            if protocol==3:
+                legacy=c.legacy_take()
+                if legacy:
+                    return {"action":legacy["command"],"data":legacy,"expires":legacy["created_at"]+30}
+            return None
+        mode=c.effective_mode()
+        with c.signal:gen=c.generation
+        command=take()
+        if protocol==3 and command is None:
+            with c.signal:
+                if gen==c.generation:
+                    c.signal.wait_for(lambda:c.generation!=gen,timeout=2 if mode=="active" else 25)
+            command=take()
+        if protocol==3 and c.boot_id==boot:c.last_seen=time.time()
+        new_mode=c.effective_mode()
+        return jsonify(ok=True,command=command,protocol=protocol,effective_mode=new_mode,sample_now=(new_mode!=mode or c.sample_seen==0))
     @bp.post("/telegram")
     def telegram():
         token=os.getenv("TELEGRAM_WEBHOOK_SECRET","")
@@ -335,11 +416,15 @@ def register(app):
         txt="PC Control: "+("ONLINE" if c.online() else "OFFLINE / noma'lum")
         parts=cmd.split()
         op=parts[0].split("@")[0] if parts else ""
+        if op in ("/status","/start","/panel"):c.touch()
         if op=="/status" and c.online():
             t=c.telemetry
             txt+="\nCPU: "+str(t.get("cpu","—"))+"%\nRAM: "+str(t.get("ram","—"))+"%"
         actions={"/off":"shutdown","/restart":"restart","/on":"pc_on","/play":"play_pause","/next":"next","/prev":"previous","/mute":"mute","/unmute":"unmute","/cancel":"cancel_shutdown"}
-        if op in actions or op=="/volume":
+        modes={"/ulash":"active","/uzish":"standby","/eco":"eco","/auto":"auto"}
+        if op in modes:
+            c.set_mode(modes[op]);txt="Ulanish rejimi: "+c.mode.upper()+". Alisa va taymerlar faol."
+        elif op in actions or op=="/volume":
             try:
                 action=actions.get(op,"volume_set")
                 data={"confirm":True}
@@ -350,12 +435,12 @@ def register(app):
             except (ValueError,IndexError) as exc:txt=str(exc)
             except Exception:txt="Buyruq bajarilmadi"
         elif op in ("/start","/help"):
-            txt+="\n/status /on /off yes /restart yes /cancel /play /next /prev /mute /unmute /volume 50\nRozetka va taymerlar Mini App ichida."
+            txt+="\n/status /on /off yes /restart yes /cancel /play /next /prev /mute /unmute /volume 50\n/ulash /uzish /eco /auto\nRozetka va taymerlar Mini App ichida."
         url=os.getenv("PC_PUBLIC_URL","").rstrip("/")+"/pc/"
         out={"chat_id":chat["id"],"text":txt}
         if url.startswith("https://"):
             out["reply_markup"]={"inline_keyboard":[[{"text":"Boshqaruv paneli","web_app":{"url":url}}]]}
-        if op in actions or op in ("/start","/status","/panel","/help","/volume"):
+        if op in modes or op in actions or op in ("/start","/status","/panel","/help","/volume"):
             if not c.bot_token:return jsonify(ok=True)
             try:requests.post("https://api.telegram.org/bot"+c.bot_token+"/sendMessage",json=out,timeout=8).raise_for_status()
             except requests.RequestException:pass
@@ -382,7 +467,7 @@ def register(app):
             for method,data in [
                 ("setWebhook",{"url":url+"/pc/telegram","secret_token":secret,"allowed_updates":["message"]}),
                 ("setChatMenuButton",{"menu_button":{"type":"web_app","text":"PC Control","web_app":{"url":url+"/pc/"}}}),
-                ("setMyCommands",{"commands":[{"command":"start","description":"Boshqaruv paneli"},{"command":"status","description":"Holat"},{"command":"on","description":"Yoqish"},{"command":"off","description":"O'chirish: /off yes"},{"command":"cancel","description":"O'chirishni bekor qilish"}]})]:
+                ("setMyCommands",{"commands":[{"command":"start","description":"Boshqaruv paneli"},{"command":"status","description":"Holat"},{"command":"on","description":"Yoqish"},{"command":"off","description":"O'chirish: /off yes"},{"command":"cancel","description":"O'chirishni bekor qilish"},{"command":"ulash","description":"Faol rejim"},{"command":"uzish","description":"Kutish rejimi"},{"command":"eco","description":"Tejamkor rejim"},{"command":"auto","description":"Smart Auto"}]})]:
                 response=requests.post(prefix+"/"+method,json=data,timeout=10)
                 print("Telegram setup",method,response.status_code, bool(response.json().get("ok")),flush=True)
                 if not response.ok or not response.json().get("ok"):
