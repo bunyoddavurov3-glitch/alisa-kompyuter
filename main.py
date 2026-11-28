@@ -131,7 +131,7 @@ def queue_command(command, **extra):
             try:
                 data=extra.copy()
                 if command=="mute" and data.get("value") is False:command="unmute"
-                control.execute(command,control.validate(command,data))
+                control.execute(command,{**control.validate(command,data),"_source":"yandex"})
                 return True
             except ValueError:return False
         if command in {"play","pause"}:return False
@@ -278,11 +278,11 @@ def capability(kind, instance, retrievable=True, **params):
 def device_catalog():
     common={"room":"Xona","properties":[],"device_info":{"manufacturer":"Windows","model":"Windows PC","sw_version":"3.1"}}
     return [
-        {**common,"id":DEVICE_ID,"name":DEVICE_NAME,"description":"Kompyuter quvvati. ON/OFF taymerlari Yandex ssenariylari orqali.","type":"devices.types.other","capabilities":[{"type":"devices.capabilities.on_off","retrievable":True,"reportable":False,"parameters":{"split":False}}]},
-        {**common,"id":MEDIA_ID,"name":"Kompyuter Media","description":"Ijro, pauza, stop, trek va ovoz. Kompyuter elektrini boshqarmaydi.","type":"devices.types.media_device","capabilities":[
+        {**common,"id":DEVICE_ID,"name":DEVICE_NAME,"description":"Quvvat. Kanal: o'chirish daqiqasi (0 = bekor). Pauza: taymerni bekor qilish.","type":"devices.types.other","capabilities":[{"type":"devices.capabilities.on_off","retrievable":True,"reportable":False,"parameters":{"split":False}},capability("range","channel",True,random_access=True,range={"min":0,"max":1440,"precision":1}),capability("toggle","pause")]},
+        {**common,"id":MEDIA_ID,"name":"Kompyuter Media","description":"ON = ijro, OFF = pauza. Kanal +/- = trek. Ovoz +/-. Kompyuter elektrini boshqarmaydi.","type":"devices.types.media_device","capabilities":[
             {"type":"devices.capabilities.on_off","retrievable":True,"reportable":False,"parameters":{"split":False}},
             capability("toggle","pause"),capability("toggle","mute"),
-            capability("range","volume",random_access=True,range={"min":0,"max":100,"precision":1},unit="unit.percent"),
+            capability("range","volume",random_access=False,range={"min":0,"max":100,"precision":5},unit="unit.percent"),
             capability("range","channel",False,random_access=False)
         ]}
     ]
@@ -310,7 +310,9 @@ def query_devices():
         did=device.get("id")
         if did==DEVICE_ID:
             # Agent reachability is the best available signal, not a physical AC measurement.
-            devices.append({"id":did,"capabilities":[capability_state("on_off","on",online)]})
+            timer=control.quick_timer() if control else None
+            remaining=max(0,math.ceil((timer["due"]-time.time())/60)) if timer else 0
+            devices.append({"id":did,"capabilities":[capability_state("on_off","on",online),capability_state("range","channel",remaining),capability_state("toggle","pause",not bool(timer))]})
         elif did==MEDIA_ID:
             if not online:
                 devices.append({"id":did,"error_code":"DEVICE_UNREACHABLE"})
@@ -318,7 +320,7 @@ def query_devices():
             caps=[]
             status=m.get("status")
             if status in {"playing","paused","stopped","closed","opened"}:
-                caps.extend([capability_state("on_off","on",status in {"playing","paused"}),capability_state("toggle","pause",status!="playing")])
+                caps.extend([capability_state("on_off","on",status=="playing"),capability_state("toggle","pause",status!="playing")])
             if type(t.get("muted")) is bool:caps.append(capability_state("toggle","mute",t["muted"]))
             if type(t.get("volume")) is int and 0<=t["volume"]<=100:caps.append(capability_state("range","volume",t["volume"]))
             devices.append({"id":did,"capabilities":caps} if caps else {"id":did,"error_code":"DEVICE_UNREACHABLE"})
@@ -340,6 +342,20 @@ def dispatch_device_action(did,ctype,state):
     def media(action,**data):
         if not queue_command(action,**data):fail("DEVICE_UNREACHABLE","Agent yoki media boshqaruvi mavjud emas")
     if did==DEVICE_ID:
+        if (ctype,instance)==("devices.capabilities.range","channel"):
+            if relative or type(value) not in (int,float) or not math.isfinite(value) or value!=int(value) or not 0<=value<=1440:
+                fail("INVALID_VALUE","Aniq daqiqa: 1–1440; 0 bekor qilish")
+            if not control:fail("DEVICE_UNREACHABLE","PC Control mavjud emas")
+            try:control.set_quick_timer(int(value),"yandex")
+            except ValueError as e:fail("INVALID_ACTION",str(e))
+            return
+        if (ctype,instance)==("devices.capabilities.toggle","pause"):
+            boolean()
+            if not value:fail("INVALID_ACTION","Taymerni boshlash uchun Kanal raqamini kiriting")
+            if not control:fail("DEVICE_UNREACHABLE","PC Control mavjud emas")
+            try:control.set_quick_timer(0,"yandex")
+            except ValueError as e:fail("INVALID_ACTION",str(e))
+            return
         if (ctype,instance)!=("devices.capabilities.on_off","on"):
             fail("INVALID_ACTION","Kompyuter faqat quvvat boshqaruvi uchun")
         boolean()
@@ -351,7 +367,7 @@ def dispatch_device_action(did,ctype,state):
         return
     if did!=MEDIA_ID:fail("DEVICE_NOT_FOUND","Qurilma topilmadi")
     if (ctype,instance)==("devices.capabilities.on_off","on"):
-        boolean();media("play" if value else "stop");return
+        boolean();media("play" if value else "pause");return
     if (ctype,instance)==("devices.capabilities.toggle","pause"):
         boolean();media("pause" if value else "play");return
     if (ctype,instance)==("devices.capabilities.toggle","mute"):
@@ -360,7 +376,7 @@ def dispatch_device_action(did,ctype,state):
         if type(value) not in (int,float) or not math.isfinite(value):fail("INVALID_VALUE","Ovoz qiymati noto'g'ri")
         if relative:
             if value==0:return
-            media("volume_up" if value>0 else "volume_down",count=max(1,min(100,round(abs(value)))))
+            media("volume_up" if value>0 else "volume_down",count=5 if abs(value)==1 else max(1,min(100,round(abs(value)))))
         else:
             if not 0<=value<=100:fail("INVALID_VALUE","Ovoz 0–100")
             media("volume_set",percent=round(value))

@@ -205,6 +205,27 @@ class Control:
                 raise ValueError("Bu vaqt uchun jadval mavjud")
             db.execute("INSERT INTO jobs(id,action,payload,due,state) VALUES(?,?,?,?,?)",(jid,action,json.dumps(payload),due,"pending"))
         return jid
+    def quick_timer(self):
+        with self.db() as db:
+            row=db.execute("SELECT id,due,payload FROM jobs WHERE action='shutdown' AND state='pending' AND due>? AND json_extract(payload,'$._quick_timer')=1 ORDER BY due LIMIT 1",(time.time(),)).fetchone()
+            if not row:return None
+            p=json.loads(row["payload"])
+            return {"id":row["id"],"due":row["due"],"minutes":p.get("_minutes"),"source":p.get("_source","mini_app")}
+    def set_quick_timer(self,minutes,source="mini_app"):
+        if type(minutes) is not int or not 0<=minutes<=1440:raise ValueError("Daqiqa 0–1440 bo'lishi kerak")
+        if source not in {"yandex","mini_app","telegram"}:raise ValueError("Noto'g'ri manba")
+        now=time.time()
+        with self.db() as db:
+            # Replace only the shared quick timer; other schedules remain untouched.
+            if db.execute("SELECT 1 FROM jobs WHERE state='running' AND json_extract(payload,'$._quick_timer')=1").fetchone():
+                raise ValueError("Taymer bajarilmoqda; o'chirishni bekor qilish tugmasidan foydalaning")
+            db.execute("UPDATE jobs SET state='cancelled',note=? WHERE action='shutdown' AND state='pending' AND json_extract(payload,'$._quick_timer')=1",("cancelled by "+source,))
+            if minutes==0:return None
+            if db.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0]>=100:raise ValueError("Faol jadval limiti: 100")
+            jid=secrets.token_hex(12)
+            payload={"_quick_timer":True,"_minutes":minutes,"_source":source,"_repeat":"once"}
+            db.execute("INSERT INTO jobs(id,action,payload,due,state) VALUES(?,?,?,?,?)",(jid,"shutdown",json.dumps(payload),now+minutes*60,"pending"))
+            return {"id":jid,"due":now+minutes*60,"minutes":minutes,"source":source}
     def tick(self):
         now=time.time()
         with self.db() as db:
@@ -314,10 +335,24 @@ def register(app):
             jobs=[]
             for row in db.execute("SELECT id,action,due,state,note,payload FROM jobs ORDER BY CASE WHEN state='pending' THEN 0 ELSE 1 END, CASE WHEN state='pending' THEN due ELSE -due END LIMIT 100"):
                 item=dict(row)
-                item["repeat"]=json.loads(item.pop("payload")).get("_repeat","once")
+                payload=json.loads(item.pop("payload"))
+                item["repeat"]=payload.get("_repeat","once")
+                item["source"]=payload.get("_source","mini_app")
+                item["quick_timer"]=bool(payload.get("_quick_timer"))
                 jobs.append(item)
-            commands=[dict(x) for x in db.execute("SELECT id,action,state,created FROM commands ORDER BY created DESC LIMIT 10")]
-        return jsonify(ok=True,**c.status(),jobs=jobs,commands=commands,integrations=c.integration_status)
+            commands=[]
+            for row in db.execute("SELECT id,action,state,created,payload FROM commands ORDER BY created DESC LIMIT 10"):
+                item=dict(row)
+                item["source"]=json.loads(item.pop("payload")).get("_source","pc_control")
+                commands.append(item)
+        return jsonify(ok=True,**c.status(),jobs=jobs,commands=commands,quick_timer=c.quick_timer(),integrations=c.integration_status)
+    @bp.post("/quick-timer")
+    def quick_timer():
+        if not user():return error("Ruxsat yo'q",401)
+        body=request.get_json(silent=True)
+        if not isinstance(body,dict):return error("Noto'g'ri JSON")
+        try:return jsonify(ok=True,quick_timer=c.set_quick_timer(body.get("minutes"),"mini_app"))
+        except ValueError as e:return error(str(e))
     @bp.post("/connection")
     def connection():
         if not user():return error("Ruxsat yo'q",401)

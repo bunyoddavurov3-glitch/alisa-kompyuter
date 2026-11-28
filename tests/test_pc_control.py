@@ -207,7 +207,7 @@ class TestAlisaMedia(unittest.TestCase):
             for value,action in [(True,"pause"),(False,"play")]:
                 r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.MEDIA_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":value}}]}]}})
                 self.assertEqual(r.status_code,200)
-                c.execute.assert_called_with(action,{})
+                c.execute.assert_called_with(action,{"_source":"yandex"})
             c.online.return_value=False
             c.execute.reset_mock()
             r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.MEDIA_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":True}}]}]}})
@@ -221,11 +221,12 @@ class TestYandexSplit(unittest.TestCase):
         from unittest.mock import patch
         catalog=main.device_catalog()
         self.assertEqual([d["id"] for d in catalog],[main.DEVICE_ID,main.MEDIA_ID])
-        self.assertEqual([c["type"] for c in catalog[0]["capabilities"]],["devices.capabilities.on_off"])
+        self.assertEqual([c["type"] for c in catalog[0]["capabilities"]],["devices.capabilities.on_off","devices.capabilities.range","devices.capabilities.toggle"])
         c=Mock()
         c.validate.side_effect=lambda a,d:d
         c.online.return_value=True
         c.telemetry={"agent_version":"3.1","media":{"status":"paused"},"volume":42,"muted":False}
+        c.quick_timer.return_value=None
         with patch.dict(main.app.extensions,{"pc_control":c}),patch.object(main,"check_access_token",return_value=(True,{"user_id":"test"})):
             client=main.app.test_client()
             def act(did,kind,instance,value,**extra):
@@ -235,21 +236,23 @@ class TestYandexSplit(unittest.TestCase):
             self.assertEqual(act(main.DEVICE_ID,"on_off","on",True)["status"],"DONE")
             c.execute.assert_called_with("pc_on",{})
             self.assertEqual(act(main.MEDIA_ID,"on_off","on",False)["status"],"DONE")
-            c.execute.assert_called_with("stop",{})
+            c.execute.assert_called_with("pause",{"_source":"yandex"})
             self.assertEqual(act(main.MEDIA_ID,"on_off","on",True)["status"],"DONE")
-            c.execute.assert_called_with("play",{})
+            c.execute.assert_called_with("play",{"_source":"yandex"})
             self.assertEqual(act(main.MEDIA_ID,"range","channel",-1,relative=True)["status"],"DONE")
-            c.execute.assert_called_with("previous",{})
+            c.execute.assert_called_with("previous",{"_source":"yandex"})
             self.assertEqual(act(main.MEDIA_ID,"range","channel",1,relative=True)["status"],"DONE")
-            c.execute.assert_called_with("next",{})
+            c.execute.assert_called_with("next",{"_source":"yandex"})
             c.execute.reset_mock()
-            self.assertEqual(act(main.DEVICE_ID,"range","channel",30)["status"],"ERROR")
-            self.assertEqual(act(main.DEVICE_ID,"toggle","pause",True)["status"],"ERROR")
+            self.assertEqual(act(main.DEVICE_ID,"range","channel",30)["status"],"DONE")
+            c.set_quick_timer.assert_called_with(30,"yandex")
+            self.assertEqual(act(main.DEVICE_ID,"toggle","pause",True)["status"],"DONE")
+            c.set_quick_timer.assert_called_with(0,"yandex")
             self.assertEqual(act(main.MEDIA_ID,"range","channel",30)["status"],"ERROR")
             c.execute.assert_not_called()
             q=client.post("/v1.0/user/devices/query",json={"devices":[{"id":main.DEVICE_ID},{"id":main.MEDIA_ID}]}).json["payload"]["devices"]
-            self.assertEqual(len(q[0]["capabilities"]),1)
-            self.assertEqual({v["state"]["instance"]:v["state"]["value"] for v in q[1]["capabilities"]},{"on":True,"pause":True,"mute":False,"volume":42})
+            self.assertEqual(len(q[0]["capabilities"]),3)
+            self.assertEqual({v["state"]["instance"]:v["state"]["value"] for v in q[1]["capabilities"]},{"on":False,"pause":True,"mute":False,"volume":42})
             r=client.get("/v1.0/user/devices").json["payload"]["devices"]
             self.assertEqual(len(r),2)
     def test_media_offline_does_not_control_power(self):
@@ -260,4 +263,36 @@ class TestYandexSplit(unittest.TestCase):
             r=main.app.test_client().post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.MEDIA_ID,"capabilities":[{"type":"devices.capabilities.on_off","state":{"instance":"on","value":False}}]}]}})
             self.assertIn("DEVICE_UNREACHABLE",r.get_data(as_text=True))
             c.execute.assert_not_called()
+
+
+class TestSharedQuickTimer(unittest.TestCase):
+    def test_replace_cancel_persist_and_isolation(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=os.path.join(d,"db");c=Control(path)
+            regular=c.schedule("shutdown",{"confirm":True},time.time()+1000)
+            q=c.set_quick_timer(60,"yandex")
+            self.assertAlmostEqual(q["due"],time.time()+3600,delta=2)
+            self.assertEqual(Control(path).quick_timer()["id"],q["id"])
+            q2=c.set_quick_timer(15,"mini_app")
+            self.assertNotEqual(q["id"],q2["id"])
+            c.set_quick_timer(0,"yandex");self.assertIsNone(c.quick_timer())
+            with c.db() as db:
+                self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",(regular,)).fetchone()[0],"pending")
+                self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",(q2["id"],)).fetchone()[0],"cancelled")
+            for n in (True,-1,1441,1.5):
+                with self.assertRaises(ValueError):c.set_quick_timer(n)
+    def test_expiry_dispatch_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(os.path.join(d,"db"));q=c.set_quick_timer(60,"yandex")
+            c.execute=Mock(return_value="queued")
+            with c.db() as db:db.execute("UPDATE jobs SET due=? WHERE id=?",(time.time()-1,q["id"]))
+            c.tick();c.tick()
+            self.assertEqual(c.execute.call_count,1)
+            self.assertEqual(c.execute.call_args.args[0],"shutdown")
+    def test_cancel_prevents_dispatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(os.path.join(d,"db"));q=c.set_quick_timer(1,"yandex");c.set_quick_timer(0,"mini_app")
+            c.execute=Mock()
+            with c.db() as db:db.execute("UPDATE jobs SET due=? WHERE id=?",(time.time()-1,q["id"]))
+            c.tick();c.execute.assert_not_called()
 if __name__=="__main__":unittest.main()
