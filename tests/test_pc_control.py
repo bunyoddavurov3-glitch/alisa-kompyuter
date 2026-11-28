@@ -205,12 +205,59 @@ class TestAlisaMedia(unittest.TestCase):
         client=main.app.test_client()
         with patch.dict(main.app.extensions,{"pc_control":c}),patch.object(main,"check_access_token",return_value=(True,"test")):
             for value,action in [(True,"pause"),(False,"play")]:
-                r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.DEVICE_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":value}}]}]}})
+                r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.MEDIA_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":value}}]}]}})
                 self.assertEqual(r.status_code,200)
                 c.execute.assert_called_with(action,{})
             c.online.return_value=False
             c.execute.reset_mock()
-            r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.DEVICE_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":True}}]}]}})
+            r=client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.MEDIA_ID,"capabilities":[{"type":"devices.capabilities.toggle","state":{"instance":"pause","value":True}}]}]}})
+            self.assertIn("DEVICE_UNREACHABLE",r.get_data(as_text=True))
+            c.execute.assert_not_called()
+
+
+class TestYandexSplit(unittest.TestCase):
+    def test_catalog_and_isolation(self):
+        import main
+        from unittest.mock import patch
+        catalog=main.device_catalog()
+        self.assertEqual([d["id"] for d in catalog],[main.DEVICE_ID,main.MEDIA_ID])
+        self.assertEqual([c["type"] for c in catalog[0]["capabilities"]],["devices.capabilities.on_off"])
+        c=Mock()
+        c.validate.side_effect=lambda a,d:d
+        c.online.return_value=True
+        c.telemetry={"agent_version":"3.1","media":{"status":"paused"},"volume":42,"muted":False}
+        with patch.dict(main.app.extensions,{"pc_control":c}),patch.object(main,"check_access_token",return_value=(True,{"user_id":"test"})):
+            client=main.app.test_client()
+            def act(did,kind,instance,value,**extra):
+                return client.post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":did,"capabilities":[{"type":"devices.capabilities."+kind,"state":{"instance":instance,"value":value,**extra}}]}]}}).json["payload"]["devices"][0]["capabilities"][0]["state"]["action_result"]
+            self.assertEqual(act(main.DEVICE_ID,"on_off","on",False)["status"],"DONE")
+            c.execute.assert_called_with("shutdown",{"confirm":True})
+            self.assertEqual(act(main.DEVICE_ID,"on_off","on",True)["status"],"DONE")
+            c.execute.assert_called_with("pc_on",{})
+            self.assertEqual(act(main.MEDIA_ID,"on_off","on",False)["status"],"DONE")
+            c.execute.assert_called_with("stop",{})
+            self.assertEqual(act(main.MEDIA_ID,"on_off","on",True)["status"],"DONE")
+            c.execute.assert_called_with("play",{})
+            self.assertEqual(act(main.MEDIA_ID,"range","channel",-1,relative=True)["status"],"DONE")
+            c.execute.assert_called_with("previous",{})
+            self.assertEqual(act(main.MEDIA_ID,"range","channel",1,relative=True)["status"],"DONE")
+            c.execute.assert_called_with("next",{})
+            c.execute.reset_mock()
+            self.assertEqual(act(main.DEVICE_ID,"range","channel",30)["status"],"ERROR")
+            self.assertEqual(act(main.DEVICE_ID,"toggle","pause",True)["status"],"ERROR")
+            self.assertEqual(act(main.MEDIA_ID,"range","channel",30)["status"],"ERROR")
+            c.execute.assert_not_called()
+            q=client.post("/v1.0/user/devices/query",json={"devices":[{"id":main.DEVICE_ID},{"id":main.MEDIA_ID}]}).json["payload"]["devices"]
+            self.assertEqual(len(q[0]["capabilities"]),1)
+            self.assertEqual({v["state"]["instance"]:v["state"]["value"] for v in q[1]["capabilities"]},{"on":True,"pause":True,"mute":False,"volume":42})
+            r=client.get("/v1.0/user/devices").json["payload"]["devices"]
+            self.assertEqual(len(r),2)
+    def test_media_offline_does_not_control_power(self):
+        import main
+        from unittest.mock import patch
+        c=Mock();c.online.return_value=False
+        with patch.dict(main.app.extensions,{"pc_control":c}),patch.object(main,"check_access_token",return_value=(True,{})):
+            r=main.app.test_client().post("/v1.0/user/devices/action",json={"payload":{"devices":[{"id":main.MEDIA_ID,"capabilities":[{"type":"devices.capabilities.on_off","state":{"instance":"on","value":False}}]}]}})
             self.assertIn("DEVICE_UNREACHABLE",r.get_data(as_text=True))
             c.execute.assert_not_called()
 if __name__=="__main__":unittest.main()

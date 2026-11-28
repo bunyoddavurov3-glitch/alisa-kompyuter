@@ -6,6 +6,7 @@ import json
 import base64
 import hashlib
 import hmac
+import math
 from collections import deque
 from urllib.parse import urlencode
 from flask import Flask, request, jsonify, redirect, render_template_string
@@ -19,6 +20,7 @@ TOKEN_SECRET = (os.environ.get("OAUTH_TOKEN_SECRET") or AGENT_SECRET or CLIENT_S
 
 DEVICE_ID = "windows_pc"
 DEVICE_NAME = "Kompyuter"
+MEDIA_ID = "windows_pc_media"
 
 AUTH_CODES = {}
 ACCESS_TOKENS = {}
@@ -270,171 +272,131 @@ def oauth_refresh():
     return oauth_token()
 
 
+def capability(kind, instance, retrievable=True, **params):
+    return {"type":"devices.capabilities."+kind,"retrievable":retrievable,"reportable":False,"parameters":{"instance":instance,**params}}
+
+def device_catalog():
+    common={"room":"Xona","properties":[],"device_info":{"manufacturer":"Windows","model":"Windows PC","sw_version":"3.1"}}
+    return [
+        {**common,"id":DEVICE_ID,"name":DEVICE_NAME,"description":"Kompyuter quvvati. ON/OFF taymerlari Yandex ssenariylari orqali.","type":"devices.types.other","capabilities":[{"type":"devices.capabilities.on_off","retrievable":True,"reportable":False,"parameters":{"split":False}}]},
+        {**common,"id":MEDIA_ID,"name":"Kompyuter Media","description":"Ijro, pauza, stop, trek va ovoz. Kompyuter elektrini boshqarmaydi.","type":"devices.types.media_device","capabilities":[
+            {"type":"devices.capabilities.on_off","retrievable":True,"reportable":False,"parameters":{"split":False}},
+            capability("toggle","pause"),capability("toggle","mute"),
+            capability("range","volume",random_access=True,range={"min":0,"max":100,"precision":1},unit="unit.percent"),
+            capability("range","channel",False,random_access=False)
+        ]}
+    ]
+
 @app.route("/v1.0/user/devices", methods=["GET"])
 def get_devices():
-    ok, token_data = check_access_token()
-    if not ok:
-        return yandex_unauthorized()
-    return jsonify({
-        "request_id": request_id(),
-        "payload": {
-            "user_id": token_data["user_id"],
-            "devices": [{
-                "id": DEVICE_ID,
-                "name": DEVICE_NAME,
-                "description": "Windows kompyuter",
-                "room": "Xona",
-                "type": "devices.types.media_device.tv_box",
-                "status_info": {"reportable": False},
-                "custom_data": {"device": DEVICE_ID},
-                "capabilities": [
-                    {"type": "devices.capabilities.toggle", "retrievable": False, "reportable": False, "parameters": {"instance": "pause"}},
-                    {"type": "devices.capabilities.on_off", "retrievable": False, "reportable": False, "parameters": {"split": False}},
-                    {"type": "devices.capabilities.toggle", "retrievable": False, "reportable": False, "parameters": {"instance": "mute"}},
-                    {"type": "devices.capabilities.range", "retrievable": True, "reportable": False, "parameters": {"instance": "volume", "random_access": True, "range": {"min": 0, "max": 100, "precision": 1}, "unit": "unit.percent"}},
-                    {"type": "devices.capabilities.range", "retrievable": True, "reportable": False, "parameters": {"instance": "channel", "random_access": True, "range": {"min": 1, "max": 1440, "precision": 1}}},
-                    {"type": "devices.capabilities.mode", "retrievable": False, "reportable": False, "parameters": {"instance": "program", "modes": [{"value": "auto"}, {"value": "▶️⏸️"}, {"value": "⏮️"}, {"value": "⏭️"}]}}
-                ],
-                "properties": [],
-                "device_info": {"manufacturer": "Windows", "model": "Windows PC", "sw_version": "1.2"}
-            }]
-        }
-    })
+    ok, token_data=check_access_token()
+    if not ok:return yandex_unauthorized()
+    return jsonify(request_id=request_id(),payload={"user_id":token_data["user_id"],"devices":device_catalog()})
 
+def capability_state(kind,instance,value):
+    return {"type":"devices.capabilities."+kind,"state":{"instance":instance,"value":value}}
 
 @app.route("/v1.0/user/devices/query", methods=["POST"])
 def query_devices():
-    ok, _ = check_access_token()
-    if not ok:
-        return yandex_unauthorized()
-    body = request.get_json(silent=True) or {}
-    online = agent_is_online()
-    remaining, minutes = timer_state()
-    devices = []
-    for device in body.get("devices", []):
-        capabilities = [{"type": "devices.capabilities.on_off", "state": {"instance": "on", "value": online}}]
-        control=app.extensions.get("pc_control")
-        if online and control and control.online():
-            t=control.telemetry
-            m=t.get("media") or {}
-            if m.get("status") in {"playing","paused","stopped"}:
-                capabilities.append({"type":"devices.capabilities.toggle","state":{"instance":"pause","value":m["status"]!="playing"}})
-            if type(t.get("muted")) is bool:
-                capabilities.append({"type":"devices.capabilities.toggle","state":{"instance":"mute","value":t["muted"]}})
-            if type(t.get("volume")) is int:
-                capabilities.append({"type":"devices.capabilities.range","state":{"instance":"volume","value":t["volume"]}})
-        if remaining is not None:
-            capabilities.append({"type": "devices.capabilities.range", "state": {"instance": "channel", "value": max(1, int((remaining + 59) / 60))}})
+    ok,_=check_access_token()
+    if not ok:return yandex_unauthorized()
+    body=request.get_json(silent=True) or {}
+    control=app.extensions.get("pc_control")
+    online=agent_is_online()
+    t=control.telemetry if control and control.online() else {}
+    m=t.get("media") or {}
+    devices=[]
+    for device in body.get("devices",[]):
+        did=device.get("id")
+        if did==DEVICE_ID:
+            # Agent reachability is the best available signal, not a physical AC measurement.
+            devices.append({"id":did,"capabilities":[capability_state("on_off","on",online)]})
+        elif did==MEDIA_ID:
+            if not online:
+                devices.append({"id":did,"error_code":"DEVICE_UNREACHABLE"})
+                continue
+            caps=[]
+            status=m.get("status")
+            if status in {"playing","paused","stopped","closed","opened"}:
+                caps.extend([capability_state("on_off","on",status in {"playing","paused"}),capability_state("toggle","pause",status!="playing")])
+            if type(t.get("muted")) is bool:caps.append(capability_state("toggle","mute",t["muted"]))
+            if type(t.get("volume")) is int and 0<=t["volume"]<=100:caps.append(capability_state("range","volume",t["volume"]))
+            devices.append({"id":did,"capabilities":caps} if caps else {"id":did,"error_code":"DEVICE_UNREACHABLE"})
+        else:devices.append({"id":did,"error_code":"DEVICE_NOT_FOUND"})
+    return jsonify(request_id=request_id(),payload={"devices":devices})
+
+class YandexActionError(Exception):
+    def __init__(self,code,message):
+        self.code=code;self.message=message
+
+def dispatch_device_action(did,ctype,state):
+    instance=state.get("instance")
+    value=state.get("value")
+    relative=state.get("relative",False)
+    control=app.extensions.get("pc_control")
+    def fail(code,message):raise YandexActionError(code,message)
+    def boolean():
+        if type(value) is not bool:fail("INVALID_VALUE","Boolean qiymat kerak")
+    def media(action,**data):
+        if not queue_command(action,**data):fail("DEVICE_UNREACHABLE","Agent yoki media boshqaruvi mavjud emas")
+    if did==DEVICE_ID:
+        if (ctype,instance)!=("devices.capabilities.on_off","on"):
+            fail("INVALID_ACTION","Kompyuter faqat quvvat boshqaruvi uchun")
+        boolean()
+        if not control:fail("DEVICE_UNREACHABLE","PC Control mavjud emas")
+        try:
+            if value:control.execute("pc_on",{})
+            else:control.execute("shutdown",control.validate("shutdown",{"confirm":True}))
+        except Exception:fail("DEVICE_UNREACHABLE","Agent yoki alohida PC rozetkasi mavjud emas")
+        return
+    if did!=MEDIA_ID:fail("DEVICE_NOT_FOUND","Qurilma topilmadi")
+    if (ctype,instance)==("devices.capabilities.on_off","on"):
+        boolean();media("play" if value else "stop");return
+    if (ctype,instance)==("devices.capabilities.toggle","pause"):
+        boolean();media("pause" if value else "play");return
+    if (ctype,instance)==("devices.capabilities.toggle","mute"):
+        boolean();media("mute",value=value);return
+    if (ctype,instance)==("devices.capabilities.range","volume"):
+        if type(value) not in (int,float) or not math.isfinite(value):fail("INVALID_VALUE","Ovoz qiymati noto'g'ri")
+        if relative:
+            if value==0:return
+            media("volume_up" if value>0 else "volume_down",count=max(1,min(100,round(abs(value)))))
         else:
-            capabilities.append({"type": "devices.capabilities.range", "state": {"instance": "channel", "value": 0}})
-        devices.append({"id": device.get("id", DEVICE_ID), "capabilities": capabilities})
-    return jsonify({"request_id": request_id(), "payload": {"devices": devices}})
+            if not 0<=value<=100:fail("INVALID_VALUE","Ovoz 0–100")
+            media("volume_set",percent=round(value))
+        return
+    if (ctype,instance)==("devices.capabilities.range","channel"):
+        # Yandex native relative channel control is used for next/previous media track only.
+        if relative is not True or type(value) not in (int,float) or not math.isfinite(value) or value==0:
+            fail("INVALID_VALUE","Faqat keyingi yoki oldingi trek")
+        media("next" if value>0 else "previous");return
+    fail("INVALID_ACTION","Qo'llab-quvvatlanmagan buyruq")
 
-
-@app.route("/v1.0/user/devices/action", methods=["POST"])
+@app.route("/v1.0/user/devices/action",methods=["POST"])
 def device_action():
-    ok, _ = check_access_token()
-    if not ok:
-        return yandex_unauthorized()
-    body = request.get_json(silent=True) or {}
-    devices = body.get("payload", {}).get("devices", [])
-    if not devices:
-        return jsonify({"request_id": request_id(), "payload": {"devices": []}})
-
-    for device in devices:
-        device_id = device.get("id", DEVICE_ID)
-        if device_id != DEVICE_ID:
-            return action_response(device_id, "devices.capabilities.on_off", "on", "ERROR", "DEVICE_NOT_FOUND", "Kompyuter qurilmasi topilmadi")
-
-        capabilities = device.get("capabilities", [])
-        pause_capability = next((c for c in capabilities if c.get("type") == "devices.capabilities.toggle" and c.get("state", {}).get("instance") == "pause"), None)
-        if pause_capability is not None:
-            state = pause_capability.get("state", {})
-            value=state.get("value")
-            if type(value) is not bool:
-                return action_response(device_id,"devices.capabilities.toggle","pause","ERROR","INVALID_VALUE","Pauza qiymati noto'g'ri")
-            if not queue_command("pause" if value else "play"):
-                return action_response(device_id,"devices.capabilities.toggle","pause","ERROR","DEVICE_UNREACHABLE","Agent v3.1 yoki faol aloqa kerak")
-            return action_response(device_id, "devices.capabilities.toggle", "pause", "DONE")
-
-        for capability in capabilities:
-            ctype = capability.get("type")
-            state = capability.get("state", {})
-            instance = state.get("instance")
-            value = state.get("value")
-            relative = state.get("relative", False)
-
-            if ctype == "devices.capabilities.on_off" and instance == "on":
-                if value is False:
-                    if not agent_is_online():
-                        return action_response(device_id, ctype, instance, "ERROR", "DEVICE_UNREACHABLE", "Windows agent ishlamayapti yoki kompyuter ulanmagan")
-                    queue_command("shutdown")
-                    return action_response(device_id, ctype, instance, "DONE")
-                control=app.extensions.get("pc_control")
-                if control:
-                    try:
-                        control.execute("pc_on",{})
-                        return action_response(device_id,ctype,instance,"DONE")
-                    except Exception:
-                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Alohida PC rozetkasi o'chirilgan holatda sozlanishi kerak")
-                return action_response(device_id, ctype, instance, "ERROR", "INVALID_ACTION", "Kompyuterni masofadan yoqish hozircha qo'llab-quvvatlanmaydi")
-
-            if ctype == "devices.capabilities.toggle" and instance == "mute":
-                if not queue_command("mute", value=bool(value)):
-                    return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
-                return action_response(device_id, ctype, instance, "DONE")
-
-            if ctype == "devices.capabilities.range" and instance == "volume":
-                try:
-                    amount = float(value)
-                except (TypeError, ValueError):
-                    return action_response(device_id, ctype, instance, "ERROR", "INVALID_VALUE", "Ovoz qiymati noto'g'ri")
-                if relative:
-                    command = "volume_up" if amount > 0 else "volume_down"
-                    count = max(1, min(100, int(round(abs(amount)))))
-                    if not queue_command(command, count=count):
-                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
-                else:
-                    percent = max(0, min(100, int(round(amount))))
-                    if not queue_command("volume_set", percent=percent):
-                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
-                return action_response(device_id, ctype, instance, "DONE")
-
-            if ctype == "devices.capabilities.range" and instance == "channel":
-                try:
-                    minutes = int(round(float(value)))
-                except (TypeError, ValueError):
-                    return action_response(device_id, ctype, instance, "ERROR", "INVALID_VALUE", "Taymer qiymati noto'g'ri")
-                if not 1 <= minutes <= 1440:
-                    return action_response(device_id, ctype, instance, "ERROR", "INVALID_VALUE", "Taymer 1-1440 daqiqa oralig'ida bo'lishi kerak")
-                set_timer(minutes)
-                queue_command("shutdown_after", seconds=minutes * 60)
-                print(f"Taymer o'rnatildi: {minutes} daqiqa", flush=True)
-                return action_response(device_id, ctype, instance, "DONE")
-
-            if ctype == "devices.capabilities.mode" and instance == "program":
-                mode = str(value or "")
-                if mode in ("▶️⏸️", "one", "play_pause"):
-                    if not queue_command("play_pause"):
-                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
-                    return action_response(device_id, ctype, instance, "DONE")
-                if mode in ("⏮️", "two", "previous"):
-                    if not queue_command("previous"):
-                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
-                    return action_response(device_id, ctype, instance, "DONE")
-                if mode in ("⏭️", "three", "next"):
-                    if not queue_command("next"):
-                        return action_response(device_id,ctype,instance,"ERROR","DEVICE_UNREACHABLE","Agent bilan aloqa yo'q")
-                    return action_response(device_id, ctype, instance, "DONE")
-                if mode == "auto":
-                    cancel_timer()
-                    queue_command("cancel_shutdown")
-                    print("Taymer bekor qilindi", flush=True)
-                    return action_response(device_id, ctype, instance, "DONE")
-
-        return action_response(device_id, "devices.capabilities.on_off", "on", "ERROR", "INVALID_ACTION", "Qo'llab-quvvatlanmagan buyruq")
-
-    return action_response(DEVICE_ID, "devices.capabilities.on_off", "on", "ERROR", "INVALID_ACTION", "Qo'llab-quvvatlanmagan buyruq")
+    ok,_=check_access_token()
+    if not ok:return yandex_unauthorized()
+    body=request.get_json(silent=True) or {}
+    output=[]
+    for device in body.get("payload",{}).get("devices",[]):
+        did=device.get("id")
+        if did not in {DEVICE_ID,MEDIA_ID}:
+            output.append({"id":did,"action_result":{"status":"ERROR","error_code":"DEVICE_NOT_FOUND"}})
+            continue
+        caps=[]
+        for cap in device.get("capabilities",[]):
+            ctype=cap.get("type")
+            state=cap.get("state") or {}
+            try:
+                dispatch_device_action(did,ctype,state)
+                result={"status":"DONE"}
+            except YandexActionError as e:
+                result={"status":"ERROR","error_code":e.code,"error_message":e.message}
+            except Exception:
+                result={"status":"ERROR","error_code":"DEVICE_UNREACHABLE"}
+            caps.append({"type":ctype,"state":{"instance":state.get("instance"),"action_result":result}})
+        output.append({"id":did,"capabilities":caps})
+    return jsonify(request_id=request_id(),payload={"devices":output})
 
 
 @app.route("/agent/poll", methods=["GET"])
