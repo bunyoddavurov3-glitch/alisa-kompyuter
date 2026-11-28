@@ -135,7 +135,12 @@ class Control:
         if action in {"plug_on","plug_off"}:
             if not self.plug.shared: raise ValueError("Umumiy rozetka sozlanmagan")
             if data.get("confirm") is not True: raise ValueError("Tasdiqlash zarur")
-            with self.plug.lock: self.plug.set(self.plug.shared,action=="plug_on")
+            with self.plug.lock:
+                target=action=="plug_on"
+                self.plug.set(self.plug.shared,target)
+                try:
+                    if self.plug.state(self.plug.shared)==target:return "power_confirmed"
+                except Exception:pass
             return "power_requested"
         if not self.online(): raise ValueError("Agent offline; buyruq navbatga qo'yilmadi")
         with self.db() as db:
@@ -150,7 +155,14 @@ class Control:
         if action=="pc_on" and not self.status()["wake_configured"]: raise ValueError("Alohida rozetka sozlanmagan")
         if action.startswith("plug_") and not self.status()["shared_plug_configured"]: raise ValueError("Umumiy rozetka sozlanmagan")
         jid=secrets.token_hex(12)
+        if repeat=="weekdays":
+            from datetime import datetime, timezone, timedelta
+            while datetime.fromtimestamp(due, timezone(timedelta(hours=5))).weekday()>=5:due+=86400
         with self.db() as db:
+            if db.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0]>=100:
+                raise ValueError("Faol jadval limiti: 100")
+            if db.execute("SELECT 1 FROM jobs WHERE state='pending' AND action=? AND ABS(due-?)<2",(action,due)).fetchone():
+                raise ValueError("Bu vaqt uchun jadval mavjud")
             db.execute("INSERT INTO jobs(id,action,payload,due,state) VALUES(?,?,?,?,?)",(jid,action,json.dumps(payload),due,"pending"))
         return jid
     def tick(self):
@@ -246,7 +258,11 @@ def register(app):
         with c.db() as db:
             db.execute("UPDATE commands SET state='expired' WHERE state='queued' AND expires<?",(time.time(),))
             db.execute("DELETE FROM commands WHERE created<?",(time.time()-30*86400,))
-            jobs=[dict(x) for x in db.execute("SELECT id,action,due,state,note FROM jobs ORDER BY due DESC LIMIT 50")]
+            jobs=[]
+            for row in db.execute("SELECT id,action,due,state,note,payload FROM jobs ORDER BY CASE WHEN state='pending' THEN 0 ELSE 1 END, CASE WHEN state='pending' THEN due ELSE -due END LIMIT 100"):
+                item=dict(row)
+                item["repeat"]=json.loads(item.pop("payload")).get("_repeat","once")
+                jobs.append(item)
             commands=[dict(x) for x in db.execute("SELECT id,action,state,created FROM commands ORDER BY created DESC LIMIT 10")]
         return jsonify(ok=True,**c.status(),jobs=jobs,commands=commands,integrations=c.integration_status)
     @bp.post("/action")

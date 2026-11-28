@@ -74,4 +74,31 @@ class TestApi(unittest.TestCase):
             self.assertEqual(command["action"],"volume_set")
             self.assertEqual(command["data"]["percent"],50)
 
+
+
+class TestPlugSchedule(unittest.TestCase):
+    def test_tokni_off_schedule_and_confirmed_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(os.path.join(d,"db"))
+            c.plug.shared="shared";c.plug.token="dummy"
+            c.plug.set=Mock();c.plug.state=Mock(return_value=False)
+            due=time.time()+60
+            with self.assertRaises(ValueError):c.schedule("plug_off",{},due)
+            jid=c.schedule("plug_off",{"confirm":True},due)
+            c.plug.set.assert_not_called()
+            with self.assertRaises(ValueError):c.schedule("plug_off",{"confirm":True},due)
+            with c.db() as db:db.execute("UPDATE jobs SET due=? WHERE id=?",(time.time()-1,jid))
+            c.tick()
+            c.plug.set.assert_called_once_with("shared",False)
+            with c.db() as db:
+                row=db.execute("SELECT state,note FROM jobs WHERE id=?",(jid,)).fetchone()
+                self.assertEqual(tuple(row),("dispatched","power_confirmed"))
+    def test_tokni_on_schedule(self):
+        with tempfile.TemporaryDirectory() as d:
+            c=Control(os.path.join(d,"db"));c.plug.shared="shared";c.plug.token="dummy"
+            c.plug.set=Mock();c.plug.state=Mock(return_value=True)
+            jid=c.schedule("plug_on",{"confirm":True},time.time()+60,"daily")
+            with c.db() as db:db.execute("UPDATE jobs SET due=? WHERE id=?",(time.time()-1,jid))
+            c.tick();c.plug.set.assert_called_once_with("shared",True)
+            with c.db() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0],1)
 if __name__=="__main__":unittest.main()
